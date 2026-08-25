@@ -1,0 +1,1299 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func testServer(t *testing.T) (*server, string, string) {
+	t.Helper()
+	t.Setenv("NODRIVE_PASSWORD", "test-password")
+	data, state := t.TempDir(), t.TempDir()
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, data, state
+}
+
+func request(s *server, method, target string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, target, body)
+	for k, v := range headers {
+		r.Header.Set(k, v)
+	}
+	w := httptest.NewRecorder()
+	s.v1File(w, r)
+	return w
+}
+
+func TestCleanPath(t *testing.T) {
+	for _, p := range []string{"../secret", "a/../../secret", `a\\b`} {
+		if _, err := cleanPath(p); err == nil {
+			t.Errorf("accepted unsafe path %q", p)
+		}
+	}
+	if got, _ := cleanPath("/docs/a"); got != "docs/a" {
+		t.Fatal(got)
+	}
+}
+
+func TestLoginAndAuth(t *testing.T) {
+	s, _, _ := testServer(t)
+	r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"test-password"}`))
+	w := httptest.NewRecorder()
+	s.login(w, r)
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var v struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &v); err != nil || !s.validToken(v.Token) {
+		t.Fatal("token invalid", err)
+	}
+}
+
+func TestLoopbackLoginNotRateLimited(t *testing.T) {
+	s, _, _ := testServer(t)
+	for i := 0; i < 8; i++ {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = "127.0.0.1:54321"
+		w := httptest.NewRecorder()
+		s.login(w, r)
+		if w.Code != 401 {
+			t.Fatalf("attempt %d: want 401, got %d %s", i+1, w.Code, w.Body.String())
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"test-password"}`))
+	r.RemoteAddr = "127.0.0.1:54321"
+	w := httptest.NewRecorder()
+	s.login(w, r)
+	if w.Code != 200 {
+		t.Fatalf("loopback login blocked after failures: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRemoteLoginRateLimited(t *testing.T) {
+	s, _, _ := testServer(t)
+	for i := 0; i < s.loginLimit; i++ {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = "203.0.113.7:44321"
+		w := httptest.NewRecorder()
+		s.login(w, r)
+		if w.Code != 401 {
+			t.Fatalf("attempt %d: want 401, got %d", i+1, w.Code)
+		}
+	}
+	r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"test-password"}`))
+	r.RemoteAddr = "203.0.113.7:44321"
+	w := httptest.NewRecorder()
+	s.login(w, r)
+	if w.Code != 429 {
+		t.Fatalf("remote client not rate limited: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestLoginRateLimitDisabled(t *testing.T) {
+	t.Setenv("LOGIN_RATE_LIMIT", "0")
+	s, _, _ := testServer(t)
+	if s.loginLimit != 0 {
+		t.Fatalf("loginLimit = %d, want 0", s.loginLimit)
+	}
+	for i := 0; i < 7; i++ {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = "203.0.113.9:44321"
+		w := httptest.NewRecorder()
+		s.login(w, r)
+		if w.Code != 401 {
+			t.Fatalf("attempt %d: want 401, got %d", i+1, w.Code)
+		}
+	}
+}
+
+func TestSecuritySettingsPersist(t *testing.T) {
+	s, data, state := testServer(t)
+	w := call(s.security, "POST", "/api/security", `{"login_rate_limit":0}`)
+	if w.Code != 200 {
+		t.Fatalf("disable failed: %d %s", w.Code, w.Body.String())
+	}
+	for i := 0; i < 7; i++ {
+		r := httptest.NewRequest("POST", "/api/login", strings.NewReader(`{"password":"wrong"}`))
+		r.RemoteAddr = "203.0.113.11:5000"
+		rec := httptest.NewRecorder()
+		s.login(rec, r)
+		if rec.Code != 401 {
+			t.Fatalf("attempt %d: want 401, got %d", i+1, rec.Code)
+		}
+	}
+	restarted, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restarted.loginLimit != 0 {
+		t.Fatalf("limit not persisted across restart: %d", restarted.loginLimit)
+	}
+	w = call(restarted.security, "POST", "/api/security", `{"login_rate_limit":5}`)
+	if w.Code != 200 || restarted.loginLimit != 5 {
+		t.Fatalf("re-enable failed: %d %s limit=%d", w.Code, w.Body.String(), restarted.loginLimit)
+	}
+	w = call(restarted.security, "POST", "/api/security", `{"login_rate_limit":-1}`)
+	if w.Code != 400 {
+		t.Fatalf("negative accepted: %d", w.Code)
+	}
+}
+
+func TestChangePasswordPersists(t *testing.T) {
+	s, data, state := testServer(t)
+	w := call(s.changePassword, "POST", "/api/password", `{"current_password":"wrong","new_password":"new-password"}`)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong current password accepted: %d %s", w.Code, w.Body.String())
+	}
+	w = call(s.changePassword, "POST", "/api/password", `{"current_password":"test-password","new_password":"new-password"}`)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("password change failed: %d %s", w.Code, w.Body.String())
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = call(s2.login, "POST", "/api/login", `{"password":"test-password"}`)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("old password accepted: %d", w.Code)
+	}
+	w = call(s2.login, "POST", "/api/login", `{"password":"new-password"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("new password rejected: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRestartKeepsMonotonicChangeIDs(t *testing.T) {
+	s, data, state := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	first, _ := strconv.ParseInt(strings.Trim(w.Header().Get("ETag"), `"`), 10, 64)
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w = request(s2, "PUT", "/api/v1/files/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	second, _ := strconv.ParseInt(strings.Trim(w.Header().Get("ETag"), `"`), 10, 64)
+	if w.Code != 200 || second <= first {
+		t.Fatalf("IDs not monotonic: %d then %d (%s)", first, second, w.Body.String())
+	}
+}
+
+func TestTombstoneAndRecreate(t *testing.T) {
+	s, _, state := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	v1 := w.Header().Get("ETag")
+	w = request(s, "DELETE", "/api/v1/files/a.txt", nil, map[string]string{"If-Match": v1})
+	if w.Code != 200 || !s.meta.Files["a.txt"].Deleted {
+		t.Fatalf("missing tombstone: %d %s", w.Code, w.Body.String())
+	}
+	deletedVersion := s.meta.Files["a.txt"].Version
+	w = request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("two"), map[string]string{"If-Match": quote(deletedVersion)})
+	if w.Code != 200 || s.meta.Files["a.txt"].Deleted || s.meta.Files["a.txt"].Version == deletedVersion {
+		t.Fatalf("recreate failed: %d %s", w.Code, w.Body.String())
+	}
+	b, err := os.ReadFile(filepath.Join(state, "state.json"))
+	if err != nil || !bytes.Contains(b, []byte(`"action": "delete"`)) {
+		t.Fatal("delete change was not persisted", err)
+	}
+}
+
+func TestManifestIncludesTombstones(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	w = request(s, "DELETE", "/api/v1/files/a.txt", nil, map[string]string{"If-Match": w.Header().Get("ETag")})
+	if w.Code != http.StatusOK {
+		t.Fatal(w.Code, w.Body.String())
+	}
+
+	r := httptest.NewRequest("GET", "/api/v1/manifest", nil)
+	w = httptest.NewRecorder()
+	s.manifest(w, r)
+	var manifest struct {
+		Files map[string]fileState `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &manifest); err != nil {
+		t.Fatal(err)
+	}
+	if tombstone, ok := manifest.Files["a.txt"]; !ok || !tombstone.Deleted || tombstone.Version == "" {
+		t.Fatalf("manifest tombstone missing or incomplete: %#v", manifest.Files["a.txt"])
+	}
+}
+
+func TestDirectoryCreateDeleteAndPersistence(t *testing.T) {
+	s, data, stateDir := testServer(t)
+	w := call(s.v1Folder, http.MethodPost, "/api/v1/folders", `{"path":"empty/nested"}`)
+	if w.Code != http.StatusCreated || w.Header().Get("ETag") == "" {
+		t.Fatalf("folder create failed: %d %s", w.Code, w.Body.String())
+	}
+	created := s.meta.Directories["empty/nested"]
+	if created.Version == "" || created.Deleted {
+		t.Fatalf("missing directory state: %#v", created)
+	}
+	if info, err := os.Stat(filepath.Join(data, "empty", "nested")); err != nil || !info.IsDir() {
+		t.Fatalf("physical directory missing: %v", err)
+	}
+
+	s, err := newServerWithState(data, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := s.meta.Directories["empty/nested"]; got != created {
+		t.Fatalf("directory state did not persist: got %#v want %#v", got, created)
+	}
+	w = call(s.v1Folder, http.MethodDelete, "/api/v1/folders?path=empty/nested", "")
+	if w.Code != http.StatusPreconditionRequired {
+		t.Fatalf("delete without If-Match got %d: %s", w.Code, w.Body.String())
+	}
+	r := httptest.NewRequest(http.MethodDelete, "/api/v1/folders?path=empty/nested", nil)
+	r.Header.Set("If-Match", quote(created.Version))
+	w = httptest.NewRecorder()
+	s.v1Folder(w, r)
+	deleted := s.meta.Directories["empty/nested"]
+	if w.Code != http.StatusOK || !deleted.Deleted || deleted.Version == created.Version {
+		t.Fatalf("folder delete failed: %d %s %#v", w.Code, w.Body.String(), deleted)
+	}
+	if _, err := os.Stat(filepath.Join(data, "empty", "nested")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("physical directory still exists: %v", err)
+	}
+
+	s, err = newServerWithState(data, stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest := call(s.manifest, http.MethodGet, "/api/v1/manifest", "")
+	var body struct {
+		Directories map[string]directoryState `json:"directories"`
+	}
+	if err := json.Unmarshal(manifest.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if got := body.Directories["empty/nested"]; !got.Deleted || got.Version != deleted.Version {
+		t.Fatalf("directory tombstone did not persist in manifest: %#v", got)
+	}
+}
+
+func TestConcurrentMutationsWithSameETag(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	etag := w.Header().Get("ETag")
+
+	start := make(chan struct{})
+	results := make(chan *httptest.ResponseRecorder, 2)
+	var wg sync.WaitGroup
+	for _, method := range []string{"PUT", "DELETE"} {
+		wg.Add(1)
+		go func(method string) {
+			defer wg.Done()
+			<-start
+			var body io.Reader
+			if method == "PUT" {
+				body = strings.NewReader("two")
+			}
+			results <- request(s, method, "/api/v1/files/a.txt", body, map[string]string{"If-Match": etag})
+		}(method)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	counts := map[int]int{}
+	for result := range results {
+		counts[result.Code]++
+		if result.Code == http.StatusPreconditionFailed && !strings.Contains(result.Body.String(), `"version"`) {
+			t.Fatalf("412 omitted current version: %s", result.Body.String())
+		}
+	}
+	if counts[http.StatusOK] != 1 || counts[http.StatusPreconditionFailed] != 1 {
+		t.Fatalf("wanted one success and one 412, got %#v", counts)
+	}
+}
+
+func TestPutRequiresPrecondition(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), nil)
+	if w.Code != http.StatusPreconditionRequired {
+		t.Fatalf("got %d, want 428: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestConfigAdvertisesV1Capabilities(t *testing.T) {
+	s, _, _ := testServer(t)
+	r := httptest.NewRequest("GET", "/api/config", nil)
+	w := httptest.NewRecorder()
+	s.config(w, r)
+	var config struct {
+		AuthEnabled  bool  `json:"auth_enabled"`
+		MaxUpload    int64 `json:"max_upload_bytes"`
+		Capabilities struct {
+			SyncProtocol         string `json:"sync_protocol"`
+			ManifestTombstones   bool   `json:"manifest_tombstones"`
+			ConditionalMutations bool   `json:"conditional_mutations"`
+		} `json:"capabilities"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &config); err != nil {
+		t.Fatal(err)
+	}
+	if config.MaxUpload != s.maxUpload || config.Capabilities.SyncProtocol != "v1" || !config.Capabilities.ManifestTombstones || !config.Capabilities.ConditionalMutations {
+		t.Fatalf("incomplete config capabilities: %#v", config)
+	}
+}
+
+func TestStalePreconditions(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	v1 := w.Header().Get("ETag")
+	w = request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("two"), map[string]string{"If-Match": v1})
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w = request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("stale"), map[string]string{"If-Match": v1})
+	if w.Code != http.StatusPreconditionFailed {
+		t.Fatalf("got %d, want 412", w.Code)
+	}
+}
+
+func TestOversizedUploadRejectedNotTruncated(t *testing.T) {
+	s, data, _ := testServer(t)
+	s.maxUpload = 4
+	w := request(s, "PUT", "/api/v1/files/large.bin", strings.NewReader("12345"), map[string]string{"If-None-Match": "*"})
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(data, "large.bin")); !os.IsNotExist(err) {
+		t.Fatal("oversized upload was stored or truncated")
+	}
+}
+
+func TestUnlimitedUploadByDefault(t *testing.T) {
+	s, data, _ := testServer(t)
+	if s.maxUpload != 0 {
+		t.Fatalf("default cap is %d, want 0 (unlimited)", s.maxUpload)
+	}
+	body := strings.Repeat("x", 1<<20)
+	w := request(s, "PUT", "/api/v1/files/big.bin", strings.NewReader(body), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	info, err := os.Stat(filepath.Join(data, "big.bin"))
+	if err != nil || info.Size() != int64(len(body)) {
+		t.Fatalf("stored %v, want %d bytes", err, len(body))
+	}
+	w = call(s.resumableUpload, "POST", "/api/v1/uploads", `{"path":"session.bin","size":536870912000}`)
+	if w.Code != 201 {
+		t.Fatalf("session got %d: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestStateFilesNotListed(t *testing.T) {
+	s, data, state := testServer(t)
+	if filepath.Dir(state) == filepath.Clean(data) || filepath.Clean(state) == filepath.Clean(data) {
+		t.Fatal("test state must be outside data")
+	}
+	r := httptest.NewRequest("GET", "/api/files/list", nil)
+	w := httptest.NewRecorder()
+	s.list(w, r)
+	if w.Code != 200 || strings.Contains(w.Body.String(), "state.json") || strings.Contains(w.Body.String(), "password") {
+		t.Fatalf("internal state leaked in listing: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestImportExistingDataWhenStateAbsent(t *testing.T) {
+	t.Setenv("NODRIVE_PASSWORD", "pw")
+	data, state := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(data, "existing.txt"), []byte("old"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st, ok := s.meta.Files["existing.txt"]; !ok || st.Deleted || st.Version == "" {
+		t.Fatalf("existing file not imported: %#v", st)
+	}
+}
+
+func TestConditionalDownloadNotModified(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	w = request(s, "GET", "/api/v1/files/a.txt", nil, map[string]string{"If-None-Match": w.Header().Get("ETag")})
+	if w.Code != http.StatusNotModified {
+		t.Fatalf("got %d, want 304", w.Code)
+	}
+}
+
+func call(handler http.HandlerFunc, method, target, body string) *httptest.ResponseRecorder {
+	w := httptest.NewRecorder()
+	handler(w, httptest.NewRequest(method, target, strings.NewReader(body)))
+	return w
+}
+
+func TestDownloadZip(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("hello"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/dir/b.txt", strings.NewReader("world"), map[string]string{"If-None-Match": "*"})
+	w := call(s.downloadZip, "POST", "/api/files/download-zip", `{"paths":["a.txt","dir"]}`)
+	if w.Code != 200 || w.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("zip failed: %d %s", w.Code, w.Body.String())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal("invalid zip", err)
+	}
+	names := map[string]string{}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		names[f.Name] = string(b)
+	}
+	if names["a.txt"] != "hello" || names["dir/b.txt"] != "world" {
+		t.Fatalf("zip contents wrong: %#v", names)
+	}
+	w = call(s.downloadZip, "POST", "/api/files/download-zip", `{"paths":["missing.txt"]}`)
+	if w.Code != 404 {
+		t.Fatalf("expected 404, got %d", w.Code)
+	}
+}
+
+func TestActivity(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	w := call(s.activity, "GET", "/api/activity?limit=1", "")
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var out struct {
+		Changes []change `json:"changes"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || len(out.Changes) != 1 {
+		t.Fatalf("activity failed: %v %#v", err, out)
+	}
+	if out.Changes[0].Path != "b.txt" {
+		t.Fatalf("expected newest first, got %q", out.Changes[0].Path)
+	}
+}
+
+func TestRecycleAndVersionRestorePersist(t *testing.T) {
+	s, data, state := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	first := strings.Trim(w.Header().Get("ETag"), `"`)
+	w = request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("two"), map[string]string{"If-Match": w.Header().Get("ETag")})
+	w = request(s, "DELETE", "/api/v1/files/a.txt", nil, map[string]string{"If-Match": w.Header().Get("ETag")})
+	if w.Code != 200 || !s.meta.Files["a.txt"].Recycled || len(s.meta.Versions["a.txt"]) != 2 {
+		t.Fatalf("delete did not retain versions: %d %#v", w.Code, s.meta)
+	}
+	w = call(s.recycle, "GET", "/api/recycle", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "a.txt") {
+		t.Fatalf("recycle list failed: %d %s", w.Code, w.Body.String())
+	}
+	w = call(s.versions, "POST", "/api/versions", `{"path":"a.txt","version":"`+first+`"}`)
+	content, _ := os.ReadFile(filepath.Join(data, "a.txt"))
+	if w.Code != 200 || string(content) != "one" {
+		t.Fatalf("version restore failed: %d %s %q", w.Code, w.Body.String(), content)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil || len(s2.meta.Versions["a.txt"]) < 2 {
+		t.Fatalf("versions not persisted: %v %#v", err, s2.meta.Versions)
+	}
+}
+
+func TestRecycleRestoreAndPermanentDelete(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "DELETE", "/api/v1/files/a.txt", nil, map[string]string{"If-Match": w.Header().Get("ETag")})
+	w = call(s.recycle, "POST", "/api/recycle", `{"path":"a.txt"}`)
+	if w.Code != 200 || s.meta.Files["a.txt"].Deleted {
+		t.Fatalf("recycle restore failed: %d %s", w.Code, w.Body.String())
+	}
+	st := s.meta.Files["a.txt"]
+	p, _ := s.safePath("a.txt", true)
+	if _, _, err := s.commitV1Delete("a.txt", p, st.Version); err != nil {
+		t.Fatal(err)
+	}
+	w = call(s.recycle, "DELETE", "/api/recycle?path=a.txt", "")
+	if w.Code != 200 || s.meta.Files["a.txt"].Recycled || len(s.meta.Versions["a.txt"]) != 0 {
+		t.Fatalf("permanent delete failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestFolderDeleteRecyclesContentsRecursively(t *testing.T) {
+	s, data, _ := testServer(t)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"test"}`)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"test/inner"}`)
+	request(s, "PUT", "/api/v1/files/test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/test/inner/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+
+	// an untracked file on disk must not block deletion
+	if err := os.WriteFile(filepath.Join(data, "test", "untracked.txt"), []byte("three"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	version := s.meta.Directories["test"].Version
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("DELETE", "/api/v1/folders?path=test", nil)
+	r.Header.Set("If-Match", `"`+version+`"`)
+	s.v1Folder(w, r)
+	if w.Code != 200 {
+		t.Fatalf("folder delete failed: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(data, "test")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("folder still on disk: %v", err)
+	}
+	for _, p := range []string{"test/a.txt", "test/inner/b.txt", "test/untracked.txt"} {
+		st, ok := s.meta.Files[p]
+		if !ok || !st.Deleted || !st.Recycled {
+			t.Fatalf("%s not recycled: %#v", p, st)
+		}
+		if len(s.meta.Versions[p]) == 0 {
+			t.Fatalf("%s has no archived version", p)
+		}
+	}
+	if !s.meta.Directories["test"].Deleted || !s.meta.Directories["test/inner"].Deleted {
+		t.Fatal("directory tombstones missing")
+	}
+
+	w = call(s.recycle, "POST", "/api/recycle", `{"path":"test/inner/b.txt"}`)
+	if w.Code != 200 {
+		t.Fatalf("restore failed: %d %s", w.Code, w.Body.String())
+	}
+	content, err := os.ReadFile(filepath.Join(data, "test", "inner", "b.txt"))
+	if err != nil || string(content) != "two" {
+		t.Fatalf("restored content wrong: %v %q", err, content)
+	}
+	if s.meta.Directories["test"].Deleted || s.meta.Directories["test/inner"].Deleted {
+		t.Fatal("ancestors still tombstoned after restore")
+	}
+}
+
+func TestFolderDeleteKeepsTreeWhenArchiveFails(t *testing.T) {
+	s, data, state := testServer(t)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"keep"}`)
+	request(s, "PUT", "/api/v1/files/keep/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	if err := os.RemoveAll(filepath.Join(state, "versions")); err != nil {
+		t.Fatal(err)
+	}
+	version := s.meta.Directories["keep"].Version
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("DELETE", "/api/v1/folders?path=keep", nil)
+	r.Header.Set("If-Match", `"`+version+`"`)
+	s.v1Folder(w, r)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("expected failure, got %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(data, "keep", "a.txt")); err != nil {
+		t.Fatalf("file lost after failed delete: %v", err)
+	}
+	if s.meta.Directories["keep"].Deleted || s.meta.Files["keep/a.txt"].Deleted {
+		t.Fatal("state mutated despite failure")
+	}
+}
+
+func TestTrashListsFolderNotItsContents(t *testing.T) {
+	s, data, _ := testServer(t)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"test"}`)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"test/inner"}`)
+	request(s, "PUT", "/api/v1/files/test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/test/inner/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	w := request(s, "PUT", "/api/v1/files/loose.txt", strings.NewReader("three"), map[string]string{"If-None-Match": "*"})
+	request(s, "DELETE", "/api/v1/files/loose.txt", nil, map[string]string{"If-Match": w.Header().Get("ETag")})
+
+	version := s.meta.Directories["test"].Version
+	w = httptest.NewRecorder()
+	r := httptest.NewRequest("DELETE", "/api/v1/folders?path=test", nil)
+	r.Header.Set("If-Match", `"`+version+`"`)
+	s.v1Folder(w, r)
+	if w.Code != 200 {
+		t.Fatalf("folder delete failed: %d %s", w.Code, w.Body.String())
+	}
+
+	w = call(s.recycle, "GET", "/api/recycle", "")
+	var out struct {
+		Files []recycleEntry `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Files) != 2 {
+		t.Fatalf("expected folder + loose file only, got %#v", out.Files)
+	}
+	if !out.Files[0].IsDirectory || out.Files[0].Path != "test" {
+		t.Fatalf("folder must be listed first: %#v", out.Files)
+	}
+	if out.Files[1].Path != "loose.txt" || out.Files[1].IsDirectory {
+		t.Fatalf("explicit file missing: %#v", out.Files)
+	}
+
+	w = call(s.recycle, "POST", "/api/recycle", `{"path":"test"}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"is_directory":true`) {
+		t.Fatalf("folder restore failed: %d %s", w.Code, w.Body.String())
+	}
+	for path, want := range map[string]string{"test/a.txt": "one", "test/inner/b.txt": "two"} {
+		content, err := os.ReadFile(filepath.Join(data, filepath.FromSlash(path)))
+		if err != nil || string(content) != want {
+			t.Fatalf("%s not restored: %v %q", path, err, content)
+		}
+	}
+	if s.meta.Directories["test"].Deleted || s.meta.Directories["test/inner"].Deleted {
+		t.Fatal("directories still tombstoned after restore")
+	}
+	w = call(s.recycle, "GET", "/api/recycle", "")
+	if strings.Contains(w.Body.String(), `"test"`) {
+		t.Fatalf("restored folder still in trash: %s", w.Body.String())
+	}
+}
+
+func TestTrashPurgeFolderDropsSubtreeArchives(t *testing.T) {
+	s, _, state := testServer(t)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"test"}`)
+	request(s, "PUT", "/api/v1/files/test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Directories["test"].Version
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("DELETE", "/api/v1/folders?path=test", nil)
+	r.Header.Set("If-Match", `"`+version+`"`)
+	s.v1Folder(w, r)
+
+	w = call(s.recycle, "DELETE", "/api/recycle?path=test", "")
+	if w.Code != 200 {
+		t.Fatalf("purge failed: %d %s", w.Code, w.Body.String())
+	}
+	if len(s.meta.Versions["test/a.txt"]) != 0 || s.meta.Files["test/a.txt"].Recycled {
+		t.Fatalf("subtree archives kept: %#v", s.meta)
+	}
+	if s.meta.Directories["test"].Recycled {
+		t.Fatal("folder still recycled after purge")
+	}
+	entries, err := os.ReadDir(filepath.Join(state, "versions"))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("version blobs left behind: %v %d", err, len(entries))
+	}
+	w = call(s.recycle, "GET", "/api/recycle", "")
+	if !strings.Contains(w.Body.String(), `"files":[]`) {
+		t.Fatalf("trash not empty: %s", w.Body.String())
+	}
+}
+
+func TestLegacyFolderWithoutDirectoryEntryGetsVersion(t *testing.T) {
+	t.Setenv("NODRIVE_PASSWORD", "test-password")
+	data, state := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(data, "Legacy Folder", "nested"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(data, "Legacy Folder", "nested", "a.txt"), []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(metadata{
+		Files: map[string]fileState{
+			"Legacy Folder/nested/a.txt": {Version: "5", Hash: "h", Size: 1, ModifiedAt: time.Now().UTC()},
+		},
+		Directories: map[string]directoryState{},
+		NextID:      5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{"Legacy Folder", "Legacy Folder/nested"} {
+		dir, ok := s.meta.Directories[path]
+		if !ok || dir.Version == "" || dir.Deleted {
+			t.Fatalf("directory %q not registered with a live version: %+v", path, dir)
+		}
+	}
+
+	w := httptest.NewRecorder()
+	s.list(w, httptest.NewRequest("GET", "/api/files/list", nil))
+	if w.Code != 200 {
+		t.Fatalf("list status %d", w.Code)
+	}
+	var listing struct {
+		Files []struct {
+			Path        string `json:"path"`
+			IsDirectory bool   `json:"is_directory"`
+			Version     string `json:"version"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &listing); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, f := range listing.Files {
+		if f.Path == "Legacy Folder" {
+			found = true
+			if !f.IsDirectory || f.Version == "" {
+				t.Fatalf("listing entry lacks a usable version: %+v", f)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("legacy folder missing from listing")
+	}
+}
+
+func TestUploadRegistersParentDirectories(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/fresh/deep/file.txt", strings.NewReader("payload"), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatalf("upload status %d: %s", w.Code, w.Body.String())
+	}
+	for _, path := range []string{"fresh", "fresh/deep"} {
+		dir, ok := s.meta.Directories[path]
+		if !ok || dir.Version == "" || dir.Deleted {
+			t.Fatalf("parent %q not registered after upload: %+v", path, dir)
+		}
+	}
+}
+
+func TestTrashMigrationMarksLegacyEntriesExplicit(t *testing.T) {
+	_, data, state := testServer(t)
+	legacy := metadata{
+		Secret: "test-secret",
+		NextID: 10,
+		Files: map[string]fileState{
+			"old/a.txt":    {Version: "2", Deleted: true, Recycled: true},
+			"old/in/b.txt": {Version: "3", Deleted: true, Recycled: true},
+			"loose.txt":    {Version: "4", Deleted: true, Recycled: true},
+			"live.txt":     {Version: "5"},
+		},
+		Directories: map[string]directoryState{
+			"old":    {Version: "6", Deleted: true},
+			"old/in": {Version: "7", Deleted: true},
+			"kept":   {Version: "8"},
+		},
+	}
+	body, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(state, "state.json"), body, 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir := s.meta.Directories["old"]; !dir.Recycled || !dir.Explicit {
+		t.Fatalf("root folder not explicit: %#v", dir)
+	}
+	if dir := s.meta.Directories["old/in"]; !dir.Recycled || dir.Explicit {
+		t.Fatalf("nested folder must stay implicit: %#v", dir)
+	}
+	if dir := s.meta.Directories["kept"]; dir.Recycled || dir.Explicit {
+		t.Fatalf("live folder touched: %#v", dir)
+	}
+	if st := s.meta.Files["old/a.txt"]; st.Explicit {
+		t.Fatalf("file under recycled folder must stay implicit: %#v", st)
+	}
+	if st := s.meta.Files["loose.txt"]; !st.Explicit {
+		t.Fatalf("standalone recycled file must become explicit: %#v", st)
+	}
+	if st := s.meta.Files["live.txt"]; st.Explicit || st.Deleted {
+		t.Fatalf("live file touched: %#v", st)
+	}
+	w := call(s.recycle, "GET", "/api/recycle", "")
+	var out struct {
+		Files []recycleEntry `json:"files"`
+	}
+	if err = json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if len(out.Files) != 2 {
+		t.Fatalf("expected folder + loose file, got %#v", out.Files)
+	}
+}
+
+func TestSearchStatsAndBatchDelete(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/docs/Alpha.txt", strings.NewReader("123"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/beta.txt", strings.NewReader("12"), map[string]string{"If-None-Match": "*"})
+	w := call(s.search, "GET", "/api/files/search?q=alpha", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), "Alpha.txt") || strings.Contains(w.Body.String(), "beta.txt") {
+		t.Fatalf("search failed: %d %s", w.Code, w.Body.String())
+	}
+	w = call(s.storageStats, "GET", "/api/storage/stats", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"live_bytes":5`) {
+		t.Fatalf("stats failed: %d %s", w.Code, w.Body.String())
+	}
+	w = call(s.batchDelete, "POST", "/api/files/batch-delete", `{"paths":["docs/Alpha.txt","beta.txt"]}`)
+	if w.Code != 200 || !s.meta.Files["docs/Alpha.txt"].Deleted || !s.meta.Files["beta.txt"].Deleted {
+		t.Fatalf("batch delete failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestBatchDeleteRollsBackOnStateFailure(t *testing.T) {
+	s, data, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	before, _ := json.Marshal(s.meta)
+	s.metaPath = filepath.Join(t.TempDir(), "missing", "state.json")
+	w := call(s.batchDelete, "POST", "/api/files/batch-delete", `{"paths":["a.txt","b.txt"]}`)
+	if w.Code != http.StatusInternalServerError {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	a, errA := os.ReadFile(filepath.Join(data, "a.txt"))
+	b, errB := os.ReadFile(filepath.Join(data, "b.txt"))
+	after, _ := json.Marshal(s.meta)
+	if errA != nil || errB != nil || string(a) != "one" || string(b) != "two" {
+		t.Fatalf("files not rolled back: %q %v, %q %v", a, errA, b, errB)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("state not rolled back\nbefore: %s\nafter: %s", before, after)
+	}
+}
+
+func TestBatchDeleteValidatesAllPathsBeforeMutation(t *testing.T) {
+	s, data, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	before := s.meta.Files["a.txt"]
+	w := call(s.batchDelete, "POST", "/api/files/batch-delete", `{"paths":["a.txt","missing.txt"]}`)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	content, err := os.ReadFile(filepath.Join(data, "a.txt"))
+	if err != nil || string(content) != "one" || s.meta.Files["a.txt"] != before || len(s.meta.Versions["a.txt"]) != 0 {
+		t.Fatalf("validation failure mutated state: %q %v %#v", content, err, s.meta)
+	}
+}
+
+func TestResumableUpload(t *testing.T) {
+	s, data, _ := testServer(t)
+	w := call(s.resumableUpload, "POST", "/api/v1/uploads", `{"path":"docs/a.txt","size":6}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatal("invalid session", err, w.Body.String())
+	}
+	chunk := func(body, contentRange string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("PUT", "/api/v1/uploads/"+created.ID, strings.NewReader(body))
+		r.Header.Set("Content-Range", contentRange)
+		for key, value := range headers {
+			r.Header.Set(key, value)
+		}
+		out := httptest.NewRecorder()
+		s.resumableUpload(out, r)
+		return out
+	}
+	w = chunk("abc", "bytes 0-2/6", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"offset":3`) {
+		t.Fatalf("first chunk: %d %s", w.Code, w.Body.String())
+	}
+	w = call(s.resumableUpload, "GET", "/api/v1/uploads/"+created.ID, "")
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"offset":3`) {
+		t.Fatalf("status: %d %s", w.Code, w.Body.String())
+	}
+	w = chunk("def", "bytes 3-5/6", map[string]string{"If-None-Match": "*"})
+	content, err := os.ReadFile(filepath.Join(data, "docs", "a.txt"))
+	if w.Code != http.StatusOK || err != nil || string(content) != "abcdef" || w.Header().Get("ETag") == "" {
+		t.Fatalf("commit: %d %s %q %v", w.Code, w.Body.String(), content, err)
+	}
+	w = call(s.resumableUpload, "GET", "/api/v1/uploads/"+created.ID, "")
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("completed session was not cleaned up: %d", w.Code)
+	}
+}
+
+func TestResumableUploadRequiresCommitPrecondition(t *testing.T) {
+	s, data, _ := testServer(t)
+	w := call(s.resumableUpload, "POST", "/api/v1/uploads", `{"path":"a.txt","size":6}`)
+	var created struct {
+		ID string `json:"id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &created)
+	put := func(body, contentRange string, headers map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("PUT", "/api/v1/uploads/"+created.ID, strings.NewReader(body))
+		r.Header.Set("Content-Range", contentRange)
+		for key, value := range headers {
+			r.Header.Set(key, value)
+		}
+		out := httptest.NewRecorder()
+		s.resumableUpload(out, r)
+		return out
+	}
+	if w = put("abc", "bytes 0-2/6", nil); w.Code != http.StatusOK {
+		t.Fatalf("first chunk: %d %s", w.Code, w.Body.String())
+	}
+	if w = put("def", "bytes 3-5/6", nil); w.Code != http.StatusPreconditionRequired {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(filepath.Join(data, "a.txt")); !os.IsNotExist(err) {
+		t.Fatal("upload committed without precondition")
+	}
+	if w = put("def", "bytes 3-5/6", map[string]string{"If-None-Match": "*"}); w.Code != http.StatusOK {
+		t.Fatalf("retry: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPutReusesExistingSpellingOfPath(t *testing.T) {
+	s, data, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/Other.zip", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	version := w.Header().Get("ETag")
+	w = request(s, "PUT", "/api/v1/files/other.zip", strings.NewReader("two"), map[string]string{"If-Match": version})
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"path":"Other.zip"`) {
+		t.Fatalf("put did not reuse the stored spelling: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.meta.Files["other.zip"]; ok {
+		t.Fatal("a second spelling was created")
+	}
+	if entries, err := os.ReadDir(data); err != nil || len(entries) != 1 || entries[0].Name() != "Other.zip" {
+		t.Fatalf("unexpected data directory: %v %v", entries, err)
+	}
+}
+
+func TestDeleteAcceptsAnyCaseOfStoredPath(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/Other.zip", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := w.Header().Get("ETag")
+	w = request(s, "DELETE", "/api/v1/files/other.zip", nil, map[string]string{"If-Match": version})
+	if w.Code != 200 || !s.meta.Files["Other.zip"].Deleted {
+		t.Fatalf("case-insensitive delete failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestCaseOnlyRenameMovesFileAndState(t *testing.T) {
+	s, data, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/other.zip", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Files["other.zip"].Version
+	w = call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"other.zip","to":"Other.zip","version":"`+version+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("case rename failed: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.meta.Files["other.zip"]; ok {
+		t.Fatal("old spelling still present")
+	}
+	st, ok := s.meta.Files["Other.zip"]
+	if !ok || st.Deleted || st.Version == version {
+		t.Fatalf("renamed state is wrong: %#v", st)
+	}
+	if entries, err := os.ReadDir(data); err != nil || len(entries) != 1 || entries[0].Name() != "Other.zip" {
+		t.Fatalf("unexpected data directory: %v %v", entries, err)
+	}
+	changes := s.meta.Changes[len(s.meta.Changes)-1]
+	if changes.Action != "rename" || changes.From != "other.zip" || changes.Path != "Other.zip" {
+		t.Fatalf("rename change is wrong: %#v", changes)
+	}
+}
+
+func TestCaseOnlyFolderRenameMovesSubtree(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/box/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Directories["box"].Version
+	w := call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"box","to":"Box","version":"`+version+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("folder case rename failed: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.meta.Directories["box"]; ok {
+		t.Fatal("old folder spelling still present")
+	}
+	if _, ok := s.meta.Files["Box/a.txt"]; !ok {
+		t.Fatalf("child not re-keyed: %v", s.meta.Files)
+	}
+	if _, ok := s.meta.Files["box/a.txt"]; ok {
+		t.Fatal("old child key still present")
+	}
+}
+
+func TestRenameRejectsDestinationHeldUnderAnotherCase(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/Taken.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Files["a.txt"].Version
+	w := call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"a.txt","to":"taken.txt","version":"`+version+`"}`)
+	if w.Code != http.StatusPreconditionFailed {
+		t.Fatalf("case collision was accepted: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.meta.Files["a.txt"]; !ok {
+		t.Fatal("source was moved despite the collision")
+	}
+}
+
+func TestRenameKeepsStoredSpellingOfParentDirectories(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/Box/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Files["Box/a.txt"].Version
+	w := call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"box/a.txt","to":"box/b.txt","version":"`+version+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("rename failed: %d %s", w.Code, w.Body.String())
+	}
+	if _, ok := s.meta.Files["Box/b.txt"]; !ok {
+		t.Fatalf("destination did not reuse the stored parent spelling: %v", s.meta.Files)
+	}
+}
+
+func TestStartupDropsTombstoneThatOnlyDiffersInCase(t *testing.T) {
+	s, data, state := testServer(t)
+	request(s, "PUT", "/api/v1/files/Test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	s.mu.Lock()
+	// State written before path canonicalization could hold both spellings as tombstones.
+	s.meta.Directories["test"] = directoryState{Version: "9000", Deleted: true}
+	s.meta.Files["test/a.txt"] = fileState{Version: "9001", Deleted: true}
+	err := s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.meta.Directories["test"]; ok {
+		t.Fatalf("stale directory tombstone survived: %v", s2.meta.Directories)
+	}
+	if _, ok := s2.meta.Files["test/a.txt"]; ok {
+		t.Fatalf("stale file tombstone survived: %v", s2.meta.Files)
+	}
+	if _, ok := s2.meta.Directories["Test"]; !ok {
+		t.Fatal("live directory was dropped")
+	}
+	if st, ok := s2.meta.Files["Test/a.txt"]; !ok || st.Deleted {
+		t.Fatalf("live file was dropped: %#v", st)
+	}
+}
+
+func TestStartupMergesLiveCaseDuplicateDirectories(t *testing.T) {
+	s, data, state := testServer(t)
+	request(s, "PUT", "/api/v1/files/Test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	s.mu.Lock()
+	// Legacy state could track one physical directory under two spellings, each with its own child.
+	s.meta.Directories["test"] = directoryState{Version: "9000"}
+	s.meta.Files["test/b.txt"] = fileState{Version: "9001", Hash: "deadbeef", Size: 3}
+	if err := os.WriteFile(filepath.Join(data, "Test", "b.txt"), []byte("two"), 0600); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	err := s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.meta.Directories["test"]; ok {
+		t.Fatalf("duplicate directory spelling survived: %v", s2.meta.Directories)
+	}
+	if _, ok := s2.meta.Directories["Test"]; !ok {
+		t.Fatal("surviving directory was dropped")
+	}
+	if _, ok := s2.meta.Files["test/b.txt"]; ok {
+		t.Fatal("child kept the redundant parent spelling")
+	}
+	if _, ok := s2.meta.Files["Test/b.txt"]; !ok {
+		t.Fatalf("child was not moved to the surviving spelling: %v", s2.meta.Files)
+	}
+	if _, ok := s2.meta.Files["Test/a.txt"]; !ok {
+		t.Fatal("existing child was lost")
+	}
+	// No tracked content may disappear during a merge.
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if _, err := os.Stat(filepath.Join(data, "Test", name)); err != nil {
+			t.Fatalf("%s missing on disk: %v", name, err)
+		}
+	}
+}
+
+func TestStartupDropsIdenticalCaseDuplicateFile(t *testing.T) {
+	s, data, state := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/Note.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	s.mu.Lock()
+	kept := s.meta.Files["Note.txt"]
+	s.meta.Files["note.txt"] = fileState{Version: "9002", Hash: kept.Hash, Size: kept.Size}
+	err := s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(s2.meta.Files) != 1 {
+		t.Fatalf("expected one entry, got %v", s2.meta.Files)
+	}
+	if _, ok := s2.meta.Files["Note.txt"]; !ok {
+		t.Fatalf("wrong spelling survived: %v", s2.meta.Files)
+	}
+	body, err := os.ReadFile(filepath.Join(data, "Note.txt"))
+	if err != nil || string(body) != "one" {
+		t.Fatalf("content lost: %q %v", body, err)
+	}
+}
+
+func TestStartupKeepsCaseDuplicatesWithDifferentContent(t *testing.T) {
+	s, data, state := testServer(t)
+	request(s, "PUT", "/api/v1/files/Note.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	s.mu.Lock()
+	s.meta.Files["note.txt"] = fileState{Version: "9002", Hash: "0f0f0f", Size: 7}
+	err := s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Different bytes are never discarded automatically: both entries must stay.
+	if _, ok := s2.meta.Files["Note.txt"]; !ok {
+		t.Fatal("live entry was dropped")
+	}
+	if _, ok := s2.meta.Files["note.txt"]; !ok {
+		t.Fatalf("conflicting entry was discarded: %v", s2.meta.Files)
+	}
+	if _, err := os.Stat(filepath.Join(data, "Note.txt")); err != nil {
+		t.Fatalf("content lost: %v", err)
+	}
+}
+
+func TestStartupPrefersDiskSpellingWhenMergingTombstones(t *testing.T) {
+	s, data, state := testServer(t)
+	request(s, "PUT", "/api/v1/files/Report.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	s.mu.Lock()
+	// A stale entry with a newer version must not win over the spelling actually on disk.
+	kept := s.meta.Files["Report.txt"]
+	s.meta.Files["report.txt"] = fileState{Version: "9500", Hash: kept.Hash, Size: kept.Size}
+	err := s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s2.meta.Files["Report.txt"]; !ok {
+		t.Fatalf("disk spelling did not win: %v", s2.meta.Files)
+	}
+	if _, ok := s2.meta.Files["report.txt"]; ok {
+		t.Fatalf("stale spelling survived: %v", s2.meta.Files)
+	}
+	entries, err := os.ReadDir(data)
+	if err != nil || len(entries) != 1 || entries[0].Name() != "Report.txt" {
+		t.Fatalf("unexpected data directory: %v %v", entries, err)
+	}
+}
+
+func TestStartupMergesEveryCaseDuplicateKindAtOnce(t *testing.T) {
+	s, data, state := testServer(t)
+	request(s, "PUT", "/api/v1/files/Test/a.txt", strings.NewReader("alpha"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/Note.txt", strings.NewReader("same"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/Other.txt", strings.NewReader("conflict"), map[string]string{"If-None-Match": "*"})
+	s.mu.Lock()
+	note := s.meta.Files["Note.txt"]
+	s.meta.Directories["test"] = directoryState{Version: "9000"}
+	s.meta.Files["test/b.txt"] = fileState{Version: "9001", Hash: "beef", Size: 5}
+	s.meta.Files["note.txt"] = fileState{Version: "9002", Hash: note.Hash, Size: note.Size}
+	s.meta.Files["other.txt"] = fileState{Version: "9004", Hash: "bbbb", Size: 4}
+	if err := os.WriteFile(filepath.Join(data, "Test", "b.txt"), []byte("bravo"), 0600); err != nil {
+		s.mu.Unlock()
+		t.Fatal(err)
+	}
+	err := s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, gone := range []string{"test/b.txt", "note.txt"} {
+		if _, ok := s2.meta.Files[gone]; ok {
+			t.Fatalf("%s survived: %v", gone, s2.meta.Files)
+		}
+	}
+	for _, want := range []string{"Test/a.txt", "Test/b.txt", "Note.txt", "Other.txt", "other.txt"} {
+		if _, ok := s2.meta.Files[want]; !ok {
+			t.Fatalf("%s missing: %v", want, s2.meta.Files)
+		}
+	}
+	if _, ok := s2.meta.Directories["test"]; ok {
+		t.Fatalf("duplicate directory survived: %v", s2.meta.Directories)
+	}
+	if _, ok := s2.meta.Directories["Test"]; !ok {
+		t.Fatalf("surviving directory was dropped: %v", s2.meta.Directories)
+	}
+	for name, want := range map[string]string{"Test\\a.txt": "alpha", "Test\\b.txt": "bravo", "Note.txt": "same", "Other.txt": "conflict"} {
+		body, err := os.ReadFile(filepath.Join(data, name))
+		if err != nil || string(body) != want {
+			t.Fatalf("%s content: %q %v", name, body, err)
+		}
+	}
+}
+
+func TestSharePasswordExpiryLimitAndPersistence(t *testing.T) {
+	s, data, state := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("secret"), map[string]string{"If-None-Match": "*"})
+	w := call(s.shares, "POST", "/api/shares", `{"path":"a.txt","expires_in":60,"password":"pw","max_downloads":1}`)
+	var sh share
+	if err := json.Unmarshal(w.Body.Bytes(), &sh); err != nil || w.Code != 201 || len(sh.Token) < 40 {
+		t.Fatalf("share creation failed: %d %s %v", w.Code, w.Body.String(), err)
+	}
+	if strings.Contains(w.Body.String(), "password") {
+		t.Fatal("share response leaked password metadata")
+	}
+	w = call(s.shares, "GET", "/api/shares", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), sh.Token) || !strings.Contains(w.Body.String(), `"password_protected":true`) || strings.Contains(w.Body.String(), "password_hash") {
+		t.Fatalf("share listing failed: %d %s", w.Code, w.Body.String())
+	}
+	s2, err := newServerWithState(data, state)
+	if err != nil || s2.meta.Shares[sh.Token].Path != "a.txt" {
+		t.Fatalf("share not persisted: %v", err)
+	}
+	w = call(s2.publicShare, "GET", "/api/public/share/"+sh.Token+"?password=bad", "")
+	if w.Code != 404 {
+		t.Fatalf("wrong password accepted: %d", w.Code)
+	}
+	w = call(s2.publicShare, "GET", "/api/public/share/"+sh.Token+"?password=pw", "")
+	if w.Code != 200 || w.Body.String() != "secret" {
+		t.Fatalf("share download failed: %d %q", w.Code, w.Body.String())
+	}
+	w = call(s2.publicShare, "GET", "/api/public/share/"+sh.Token+"?password=pw", "")
+	if w.Code != 404 {
+		t.Fatalf("download limit not enforced: %d", w.Code)
+	}
+	s2.mu.Lock()
+	expired := s2.meta.Shares[sh.Token]
+	expired.ExpiresAt = expired.ExpiresAt.Add(-120 * time.Second)
+	expired.Downloads = 0
+	s2.meta.Shares[sh.Token] = expired
+	s2.mu.Unlock()
+	w = call(s2.publicShare, "GET", "/api/public/share/"+sh.Token+"?password=pw", "")
+	if w.Code != 404 {
+		t.Fatalf("expired share accepted: %d", w.Code)
+	}
+}

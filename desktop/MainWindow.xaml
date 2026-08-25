@@ -1,0 +1,145 @@
+<Window x:Class="NoDrive.Desktop.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="NoDrive" Height="720" Width="1060" MinHeight="650" MinWidth="900"
+        Background="#F4F7FB" FontFamily="Segoe UI" Closing="Window_Closing">
+    <Window.Resources>
+        <Style x:Key="Nav" TargetType="TabItem">
+            <Setter Property="Foreground" Value="#AFC0D8" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="Padding" Value="22,14" />
+            <Setter Property="Margin" Value="10,2" />
+            <Setter Property="HorizontalContentAlignment" Value="Left" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="TabItem">
+                        <Border x:Name="Panel" Background="Transparent" CornerRadius="8" Padding="{TemplateBinding Padding}">
+                            <ContentPresenter />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Panel" Property="Background" Value="#2A3B56" />
+                                <Setter Property="Foreground" Value="White" />
+                            </Trigger>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Panel" Property="Background" Value="#24344D" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="Card" TargetType="Border">
+            <Setter Property="Background" Value="White" />
+            <Setter Property="BorderBrush" Value="#E1E8F2" />
+            <Setter Property="BorderThickness" Value="1" />
+            <Setter Property="CornerRadius" Value="12" />
+            <Setter Property="Padding" Value="20" />
+        </Style>
+        <Style x:Key="Primary" TargetType="Button">
+            <Setter Property="Background" Value="#2563EB" />
+            <Setter Property="Foreground" Value="White" />
+            <Setter Property="BorderThickness" Value="0" />
+            <Setter Property="Padding" Value="20,11" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <Style x:Key="Field" TargetType="TextBox">
+            <Setter Property="Height" Value="42" />
+            <Setter Property="Padding" Value="12,8" />
+            <Setter Property="BorderBrush" Value="#D8E0EC" />
+            <Setter Property="VerticalContentAlignment" Value="Center" />
+        </Style>
+        <Style x:Key="Label" TargetType="TextBlock">
+            <Setter Property="Margin" Value="0,0,0,7" />
+            <Setter Property="Foreground" Value="#536176" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+        </Style>
+        <DataTemplate x:Key="ActivityTemplate">
+            <Border Padding="12" BorderBrush="#EDF1F6" BorderThickness="0,0,0,1">
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="70" />
+                        <ColumnDefinition Width="90" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="{Binding TimeText}" Foreground="#8491A5" />
+                    <TextBlock Grid.Column="1" Text="{Binding Category}" FontWeight="SemiBold" Foreground="#315A9E" />
+                    <TextBlock Grid.Column="2" Text="{Binding Message}" TextWrapping="Wrap" Foreground="#425067" />
+                </Grid>
+            </Border>
+        </DataTemplate>
+    </Window.Resources>
+
+    <Grid>
+        <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="220" />
+            <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <Border Background="#17243A">
+            <Grid>
+                <Grid.RowDefinitions>
+                    <RowDefinition Height="Auto" />
+                    <RowDefinition Height="*" />
+                    <RowDefinition Height="Auto" />
+                </Grid.RowDefinitions>
+                <StackPanel Margin="24,26,20,20">
+                    <TextBlock Text="NoDrive" Foreground="White" FontSize="27" FontWeight="Bold" />
+                    <TextBlock Text="Desktop Sync" Foreground="#8194AF" Margin="0,3,0,0" />
+                </StackPanel>
+                <TabControl Grid.Row="1" TabStripPlacement="Left" SelectedIndex="{Binding SelectedPage}"
+                            Background="Transparent" BorderThickness="0">
+                    <TabControl.Resources><Style TargetType="TabPanel"><Setter Property="Background" Value="Transparent" /></Style></TabControl.Resources>
+                    <TabItem Style="{StaticResource Nav}" Header="Dashboard" />
+                    <TabItem Style="{StaticResource Nav}" Header="Activity" />
+                    <TabItem Style="{StaticResource Nav}" Header="Conflicts" />
+                    <TabItem Style="{StaticResource Nav}" Header="Settings" />
+                </TabControl>
+                <StackPanel Grid.Row="2" Margin="22,15,22,24">
+                    <TextBlock Text="STATUS" Foreground="#71849F" FontSize="11" FontWeight="Bold" />
+                    <StackPanel Orientation="Horizontal" Margin="0,8,0,0">
+                        <Ellipse Width="9" Height="9" Fill="#51D88A" Margin="0,3,9,0" />
+                        <TextBlock Text="{Binding Status}" Foreground="White" FontWeight="SemiBold" />
+                    </StackPanel>
+                </StackPanel>
+            </Grid>
+        </Border>
+
+        <TabControl Grid.Column="1" SelectedIndex="{Binding SelectedPage}" Background="Transparent" BorderThickness="0">
+            <TabControl.ItemContainerStyle><Style TargetType="TabItem"><Setter Property="Visibility" Value="Collapsed" /></Style></TabControl.ItemContainerStyle>
+            <TabItem>
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="32,28">
+                        <TextBlock Text="Dashboard" FontSize="28" FontWeight="Bold" Foreground="#17243A" />
+                        <TextBlock Text="Overview of your synchronization health" Foreground="#718096" Margin="0,5,0,24" />
+                        <Grid>
+                            <Grid.ColumnDefinitions><ColumnDefinition /><ColumnDefinition /><ColumnDefinition /></Grid.ColumnDefinitions>
+                            <Border Style="{StaticResource Card}" Margin="0,0,12,0"><StackPanel><TextBlock Text="ACTIVITY" Foreground="#7A8799" FontSize="11" FontWeight="Bold"/><TextBlock Text="{Binding ActivityCount}" FontSize="30" FontWeight="Bold" Foreground="#17243A" Margin="0,8,0,0"/></StackPanel></Border>
+                            <Border Grid.Column="1" Style="{StaticResource Card}" Margin="6,0"><StackPanel><TextBlock Text="FAILED" Foreground="#7A8799" FontSize="11" FontWeight="Bold"/><TextBlock Text="{Binding FailedCount}" FontSize="30" FontWeight="Bold" Foreground="#DC4C64" Margin="0,8,0,0"/></StackPanel></Border>
+                            <Border Grid.Column="2" Style="{StaticResource Card}" Margin="12,0,0,0"><StackPanel><TextBlock Text="CONFLICTS" Foreground="#7A8799" FontSize="11" FontWeight="Bold"/><TextBlock Text="{Binding ConflictCount}" FontSize="30" FontWeight="Bold" Foreground="#D98A20" Margin="0,8,0,0"/></StackPanel></Border>
+                        </Grid>
+                        <Border Style="{StaticResource Card}" Margin="0,20,0,0">
+                            <Grid>
+                                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                                <StackPanel><TextBlock Text="Synchronization" FontSize="18" FontWeight="SemiBold" Foreground="#17243A"/><TextBlock Text="{Binding Status}" FontSize="24" FontWeight="Bold" Foreground="#2563EB" Margin="0,12,0,0"/><TextBlock Text="{Binding LastSyncText, StringFormat=Last successful sync: {0}}" Foreground="#718096" Margin="0,6,0,0"/></StackPanel>
+                                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><Button Content="Open folder" Command="{Binding OpenSyncFolderCommand}" Padding="18,11" Margin="0,0,10,0"/><Button Style="{StaticResource Primary}" Content="{Binding ToggleSyncLabel}" Command="{Binding ToggleSyncCommand}"/></StackPanel>
+                            </Grid>
+                        </Border>
+                        <Border Style="{StaticResource Card}" Margin="0,20,0,0">
+                            <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="220"/></Grid.RowDefinitions><TextBlock Text="Recent activity" FontSize="17" FontWeight="SemiBold" Foreground="#17243A"/><ListBox Grid.Row="1" Margin="0,10,0,0" BorderThickness="0" ItemsSource="{Binding ActivityEntries}" ItemTemplate="{StaticResource ActivityTemplate}"/></Grid>
+                        </Border>
+                    </StackPanel>
+                </ScrollViewer>
+            </TabItem>
+            <TabItem>
+                <Grid Margin="32,28"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><StackPanel><TextBlock Text="Activity" FontSize="28" FontWeight="Bold" Foreground="#17243A"/><TextBlock Text="Successful operations and failed synchronization attempts" Foreground="#718096" Margin="0,5,0,22"/></StackPanel><TabControl Grid.Row="1" Background="White"><TabItem Header="All activity"><ListBox BorderThickness="0" ItemsSource="{Binding ActivityEntries}" ItemTemplate="{StaticResource ActivityTemplate}"/></TabItem><TabItem Header="Failed sync"><Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><Button Style="{StaticResource Primary}" HorizontalAlignment="Right" Margin="12" Content="Retry now" Command="{Binding RetryCommand}"/><ListBox Grid.Row="1" BorderThickness="0" ItemsSource="{Binding FailedEntries}" ItemTemplate="{StaticResource ActivityTemplate}"/></Grid></TabItem></TabControl></Grid>
+            </TabItem>
+            <TabItem>
+                <Grid Margin="32,28"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions><StackPanel><TextBlock Text="Conflicts" FontSize="28" FontWeight="Bold" Foreground="#17243A"/><TextBlock Text="Local copies preserved when both sides changed" Foreground="#718096" Margin="0,5,0,22"/></StackPanel><Border Grid.Row="1" Style="{StaticResource Card}"><ListBox BorderThickness="0" ItemsSource="{Binding ConflictEntries}" ItemTemplate="{StaticResource ActivityTemplate}"/></Border></Grid>
+            </TabItem>
+            <TabItem>
+                <ScrollViewer VerticalScrollBarVisibility="Auto"><StackPanel Margin="32,28"><TextBlock Text="Settings" FontSize="28" FontWeight="Bold" Foreground="#17243A"/><TextBlock Text="Connection, local storage, and application behavior" Foreground="#718096" Margin="0,5,0,22"/><Border Style="{StaticResource Card}"><StackPanel><TextBlock Style="{StaticResource Label}" Text="Server URL"/><TextBox Style="{StaticResource Field}" Text="{Binding ServerUrl, UpdateSourceTrigger=PropertyChanged}"/><TextBlock Style="{StaticResource Label}" Text="Password" Margin="0,18,0,7"/><PasswordBox x:Name="PasswordInput" Height="42" Padding="12,8" PasswordChanged="PasswordBox_PasswordChanged"/><TextBlock Style="{StaticResource Label}" Text="Sync folder" Margin="0,18,0,7"/><Grid><Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBox Style="{StaticResource Field}" Text="{Binding SyncFolder, UpdateSourceTrigger=PropertyChanged}"/><Button Grid.Column="1" Margin="10,0,0,0" Padding="18,0" Content="Browse" Command="{Binding BrowseCommand}"/></Grid><CheckBox Margin="0,20,0,0" Content="Start NoDrive when I sign in to Windows" IsChecked="{Binding StartWithWindows}"/><CheckBox Margin="0,10,0,0" Content="Remember password securely" IsChecked="{Binding RememberPassword}"/><StackPanel Orientation="Horizontal" Margin="0,22,0,0"><Button Style="{StaticResource Primary}" Content="Test connection" Command="{Binding TestConnectionCommand}"/><Button Content="Open diagnostic log" Command="{Binding OpenLogCommand}" Padding="18,11" Margin="10,0,0,0"/></StackPanel></StackPanel></Border></StackPanel></ScrollViewer>
+            </TabItem>
+        </TabControl>
+    </Grid>
+</Window>

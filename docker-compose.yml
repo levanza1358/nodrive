@@ -1,0 +1,11 @@
+services:
+  nodrive:
+    build: .
+    container_name: nodrive
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:1325:1325"
+    volumes:
+      - ./data:/app/data
+      - ./state:/app/state

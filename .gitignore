@@ -1,0 +1,20 @@
+dist/
+data/
+state/
+*.log
+.env
+
+# Rust / Tauri
+desktop-tauri/src-tauri/target/
+desktop-tauri/node_modules/
+
+# Go
+server/nodrive.exe
+server/*.test
+
+# Node
+web/node_modules/
+
+# Temp probes
+scripts/zz_*
+scripts/zz-*

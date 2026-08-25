@@ -1,0 +1,475 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import "./styles.css";
+import logo from "./assets/logo.png";
+import { icon } from "./assets/icons";
+
+type Activity = {
+  time: string;
+  level: string;
+  category: string;
+  path: string;
+  message: string;
+  active: boolean;
+  progress: number | null;
+  transferred: number;
+  total: number | null;
+};
+
+type Settings = {
+  server_url: string;
+  sync_folder: string;
+  start_with_windows: boolean;
+  include_roots: string[];
+  exclude_patterns: string[];
+  bandwidth_limit_kib: number;
+  schedule_interval_minutes: number;
+};
+
+type Snapshot = {
+  status: string;
+  running: boolean;
+  last_sync: string | null;
+  settings: Settings;
+  activity: Activity[];
+  failed: Activity[];
+  conflicts: Activity[];
+};
+
+type BuildInfo = {
+  version: string;
+  build: string;
+};
+
+type Page = "overview" | "activity" | "conflicts" | "settings";
+
+const root = document.querySelector<HTMLDivElement>("#app");
+if (!root) throw new Error("App root not found");
+
+const savedTheme = localStorage.getItem("theme");
+let dark = savedTheme ? savedTheme === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
+document.documentElement.dataset.theme = dark ? "dark" : "light";
+
+root.innerHTML = `
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand"><img class="brand-mark" src="${logo}" alt="" width="34" height="34"><strong>NoDrive</strong></div>
+      <nav class="nav" aria-label="Main navigation">
+        <button class="nav-item active" data-page="overview"><span class="ico">${icon("overview")}</span><span>Overview</span></button>
+        <button class="nav-item" data-page="activity"><span class="ico">${icon("activity")}</span><span>Activity</span><span id="activityBadge" class="badge hidden"></span></button>
+        <button class="nav-item" data-page="conflicts"><span class="ico">${icon("conflicts")}</span><span>Conflicts</span><span id="conflictBadge" class="badge warning hidden"></span></button>
+        <button class="nav-item" data-page="settings"><span class="ico">${icon("settings")}</span><span>Settings</span></button>
+      </nav>
+      <button id="themeButton" class="theme-button" type="button" aria-label="Switch to dark mode"><span id="themeIcon" class="ico">${icon("moon")}</span><span id="themeLabel">Dark mode</span></button>
+      <div class="sidebar-footer">
+        <div id="sideStatusDot" class="status-dot paused"></div>
+        <div><small>SYNC STATUS</small><strong id="sideStatus">Loading…</strong></div>
+      </div>
+      <p class="build-stamp" id="buildStamp" title="Installed build">—</p>
+    </aside>
+
+    <main class="main">
+      <div id="globalAlert" class="alert hidden" role="alert"><span id="alertText"></span><button id="dismissAlert" class="ico" aria-label="Dismiss message">${icon("close")}</button></div>
+
+      <section class="page active" data-view="overview">
+        <header class="page-header">
+          <div><p class="eyebrow">PERSONAL CLOUD</p><h1>Welcome back</h1><p class="subtitle">Your local and server files stay in sync.</p></div>
+          <button id="syncButton" class="button primary" disabled><span id="syncButtonIcon" class="ico">${icon("play")}</span><span id="syncButtonText">Loading</span></button>
+        </header>
+
+        <section class="hero-card">
+          <div class="sync-visual"><div id="heroIcon" class="sync-icon paused">${icon("activity")}</div><span id="heroPulse" class="pulse hidden"></span></div>
+          <div class="hero-copy"><div class="status-line"><span id="heroStatus">Setting up NoDrive</span><span id="heroPill" class="status-pill paused">Loading</span></div><p id="heroDetail">Reading app settings…</p><p id="lastSync" class="last-sync">Never synced</p></div>
+          <button id="retryButton" class="button secondary hidden">Try again</button>
+        </section>
+
+        <div class="stat-grid">
+          <article class="stat-card"><span class="stat-icon blue">${icon("activity")}</span><div><small>ACTIVITY</small><strong id="activityCount">0</strong><span>recent operations</span></div></article>
+          <article class="stat-card"><span class="stat-icon red">${icon("alert")}</span><div><small>FAILED</small><strong id="failedCount">0</strong><span>need attention</span></div></article>
+          <article class="stat-card"><span class="stat-icon amber">${icon("conflicts")}</span><div><small>CONFLICTS</small><strong id="conflictCount">0</strong><span>copies preserved</span></div></article>
+        </div>
+
+        <div class="content-grid">
+          <section class="panel"><div class="panel-head"><div><h2>Recent activity</h2><p>Latest changes from this device</p></div><button class="text-button" data-go="activity">View all</button></div><div id="recentActivity" class="activity-list"></div></section>
+          <section class="panel quick-panel"><div class="panel-head"><div><h2>Quick access</h2><p>Your folder and connection</p></div></div><button id="openFolderButton" class="quick-action"><span class="quick-icon">${icon("folder")}</span><span><strong>Open sync folder</strong><small id="folderSummary">Not selected</small></span><span class="ico chevron">${icon("chevron")}</span></button><button class="quick-action" data-go="settings"><span class="quick-icon">${icon("link")}</span><span><strong>Connection settings</strong><small id="serverSummary">Not configured</small></span><span class="ico chevron">${icon("chevron")}</span></button><button id="openLogButton" class="quick-action"><span class="quick-icon">${icon("log")}</span><span><strong>Open diagnostic log</strong><small>For troubleshooting</small></span><span class="ico chevron">${icon("chevron")}</span></button></section>
+        </div>
+      </section>
+
+      <section class="page" data-view="activity">
+        <header class="page-header compact"><div><p class="eyebrow">HISTORY</p><h1>Activity</h1><p class="subtitle">Monitor transfers and sync issues.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
+        <div class="filter-tabs" role="tablist" aria-label="Activity filter"><button class="active" data-filter="all" role="tab">All <span id="allCount">0</span></button><button data-filter="failed" role="tab">Failed <span id="filterFailedCount">0</span></button></div>
+        <section class="panel list-panel"><div id="activityList" class="activity-list full"></div></section>
+      </section>
+
+      <section class="page" data-view="conflicts">
+        <header class="page-header compact"><div><p class="eyebrow">DATA PROTECTION</p><h1>Conflicts</h1><p class="subtitle">NoDrive preserves a local copy when both sides change.</p></div><button id="conflictFolderButton" class="button secondary">Open sync folder</button></header>
+        <div class="info-banner"><span class="ico">${icon("info")}</span><p><strong>Your data stays safe.</strong> Conflict files receive a unique name so they do not overwrite the server version. Review, merge, or delete them manually.</p></div>
+        <section class="panel list-panel"><div id="conflictList" class="activity-list full"></div></section>
+      </section>
+
+      <section class="page" data-view="settings">
+        <header class="page-header compact"><div><p class="eyebrow">CONFIGURATION</p><h1>Settings</h1><p class="subtitle">Configure the server, local folder, and app behavior.</p></div></header>
+        <form id="settingsForm" class="settings-layout">
+          <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><div><h2>Server connection</h2><p>Credentials are securely stored in Windows Credential Manager.</p></div></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS is required except for localhost development servers.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to use the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="C:\\Users\\You\\NoDrive" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise sync runs at this interval while resumed.</p><label class="switch-row"><span><strong>Start with Windows</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
+          <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><div><h2>Reset client data</h2><p>Return this app to its factory state.</p></div></div><p class="field-help">Removes the saved server, password, sync baselines, and logs from this computer, and turns off start with Windows. Files already synchronized are <strong>not</strong> deleted: they stay on this PC and on the server. After a reset you link a new empty folder.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
+          <div class="save-bar" id="saveBar" data-dirty="false"><div><strong id="saveTitle">Unsaved changes</strong><span id="saveHint">Save to restart sync with the new configuration.</span></div><button id="saveButton" type="submit" class="button primary">Save settings</button></div>
+        </form>
+      </section>
+    </main>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="confirmBackdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
+      <h2 id="confirmTitle">Reset NoDrive to factory settings?</h2>
+      <div id="confirmBody">
+        <p>The saved server, password, sync baselines, and logs on this computer are removed, and start with Windows is turned off.</p>
+        <p><strong>Synchronized files are kept</strong>, both on this PC and on the server. After the reset you link a new empty folder.</p>
+      </div>
+      <label class="confirm-field" for="confirmPhrase">Type <strong>RESET</strong> to confirm</label>
+      <input id="confirmPhrase" type="text" spellcheck="false" autocomplete="off" placeholder="RESET" aria-describedby="confirmPhraseHelp">
+      <p class="field-help" id="confirmPhraseHelp">The button stays disabled until the word matches exactly.</p>
+      <div class="modal-actions">
+        <button id="confirmCancel" type="button" class="button secondary">Cancel</button>
+        <button id="confirmAccept" type="button" class="button danger" disabled>Reset client data</button>
+      </div>
+    </div>
+  </div>
+`;
+
+const element = <T extends HTMLElement>(id: string): T => {
+  const value = document.getElementById(id) as T | null;
+  if (!value) throw new Error(`Missing element: ${id}`);
+  return value;
+};
+
+let snapshot: Snapshot | null = null;
+let page: Page = "overview";
+let activityFilter: "all" | "failed" = "all";
+let saving = false;
+
+const statusTone = (value: string, running: boolean) => {
+  if (/fix password/i.test(value)) return "error";
+  if (/fail|error/i.test(value)) return "error";
+  if (/up to date/i.test(value)) return "success";
+  return running ? "syncing" : "paused";
+};
+
+const friendlyStatus = (value: string) => ({
+  Paused: "Paused",
+  Syncing: "Syncing",
+  "Up to date": "Up to date",
+  "Sync failed": "Sync failed",
+}[value] ?? value);
+
+const detailFor = (value: string, running: boolean) => {
+  if (/fix password/i.test(value)) return "Sync stopped because the server rejected the password. Open Settings, re-enter the password, then save.";
+  if (/fail|error/i.test(value)) return "The last sync failed. Check your connection and try again.";
+  if (/up to date/i.test(value)) return "All local and server changes are synced.";
+  if (running) return "NoDrive is checking for local and server changes.";
+  return "Sync is paused. Changes will not transfer until resumed.";
+};
+
+const formatTime = (value: string | null) => {
+  if (!value) return "Never synced";
+  const date = new Date(value);
+  return Number.isNaN(date.getTime()) ? value : `Last successful sync ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(date)}`;
+};
+
+const categoryIcon = (category: string) => {
+  if (/upload/i.test(category)) return icon("upload");
+  if (/download/i.test(category)) return icon("download");
+  if (/delete/i.test(category)) return icon("close");
+  if (/conflict/i.test(category)) return icon("conflicts");
+  if (/sync/i.test(category)) return icon("activity");
+  return icon("dot");
+};
+
+const formatBytes = (value: number) => {
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return `${unit === 0 ? size : size.toFixed(size < 10 ? 1 : 0)} ${units[unit]}`;
+};
+
+const RING = 2 * Math.PI * 12;
+
+const progressRing = (item: Activity) => {
+  const percent = item.progress ?? 0;
+  const offset = item.progress === null ? RING * 0.75 : RING * (1 - percent / 100);
+  return `<span class="activity-icon ring ${item.progress === null ? "spin" : ""}" role="img" aria-label="${item.progress === null ? "Transferring" : `${percent}% complete`}"><svg viewBox="0 0 28 28" aria-hidden="true"><circle class="ring-track" cx="14" cy="14" r="12"></circle><circle class="ring-value" cx="14" cy="14" r="12" stroke-dasharray="${RING.toFixed(2)}" stroke-dashoffset="${offset.toFixed(2)}"></circle></svg><em aria-hidden="true">${categoryIcon(item.category)}</em></span>`;
+};
+
+const activityDetail = (item: Activity) => {
+  if (!item.active) return item.path ? `${escapeHtml(item.message)} · ${escapeHtml(item.time)}` : escapeHtml(item.time);
+  const verb = /upload/i.test(item.category) ? "Uploading" : "Downloading";
+  const size = item.total === null ? formatBytes(item.transferred) : `${formatBytes(item.transferred)} of ${formatBytes(item.total)}`;
+  return `${verb} · ${escapeHtml(size)}${item.progress === null ? "" : ` · ${item.progress}%`}`;
+};
+
+const activityMarkup = (items: Activity[], emptyTitle: string, emptyText: string) => {
+  if (!items.length) return `<div class="empty-state"><span class="ico">${icon("check")}</span><h3>${emptyTitle}</h3><p>${emptyText}</p></div>`;
+  return items.map((item) => `<article class="activity-item ${item.level.toLowerCase()}${item.active ? " active" : ""}">${item.active ? progressRing(item) : `<span class="activity-icon ${item.category.toLowerCase()}">${categoryIcon(item.category)}</span>`}<div><strong>${escapeHtml(item.path || item.message)}</strong><span>${activityDetail(item)}</span></div><span class="level-dot" title="${escapeHtml(item.level)}"></span></article>`).join("");
+};
+
+const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character);
+
+function render(value: Snapshot) {
+  snapshot = value;
+  const tone = statusTone(value.status, value.running);
+  const label = friendlyStatus(value.status);
+  element("sideStatus").textContent = label;
+  element("sideStatusDot").className = `status-dot ${tone}`;
+  element("heroStatus").textContent = label;
+  element("heroPill").textContent = label;
+  element("heroPill").className = `status-pill ${tone}`;
+  element("heroIcon").className = `sync-icon ${tone}`;
+  element("heroDetail").textContent = detailFor(value.status, value.running);
+  element("lastSync").textContent = formatTime(value.last_sync);
+  element("heroPulse").classList.toggle("hidden", tone !== "syncing");
+  element("retryButton").classList.toggle("hidden", tone !== "error");
+
+  const syncButton = element<HTMLButtonElement>("syncButton");
+  syncButton.disabled = saving;
+  element("syncButtonText").textContent = value.running ? "Pause sync" : "Resume sync";
+  element("syncButtonIcon").innerHTML = value.running ? icon("pause") : icon("play");
+
+  element("activityCount").textContent = String(value.activity.length);
+  element("failedCount").textContent = String(value.failed.length);
+  element("conflictCount").textContent = String(value.conflicts.length);
+  setBadge("activityBadge", value.activity.length);
+  setBadge("conflictBadge", value.conflicts.length);
+  element("folderSummary").textContent = value.settings.sync_folder || "Not selected";
+  element("serverSummary").textContent = value.settings.server_url || "Not configured";
+  element("recentActivity").innerHTML = activityMarkup(value.activity.slice(0, 5), "No activity yet", "Transfer activity will appear here.");
+  element("allCount").textContent = String(value.activity.length);
+  element("filterFailedCount").textContent = String(value.failed.length);
+  renderActivityList();
+  element("conflictList").innerHTML = activityMarkup(value.conflicts, "No conflicts", "All changes synced without conflicts.");
+  fillSettings(value.settings);
+}
+
+function setBadge(id: string, count: number) {
+  const badge = element(id);
+  badge.textContent = count > 99 ? "99+" : String(count);
+  badge.classList.toggle("hidden", count === 0);
+}
+
+function fillSettings(settings: Settings) {
+  const form = element<HTMLFormElement>("settingsForm");
+  if (form.dataset.dirty === "true") return;
+  element<HTMLInputElement>("serverUrl").value = settings.server_url;
+  element<HTMLInputElement>("syncFolder").value = settings.sync_folder;
+  element<HTMLInputElement>("startWithWindows").checked = settings.start_with_windows;
+  element<HTMLTextAreaElement>("includeRoots").value = settings.include_roots.join("\n");
+  element<HTMLTextAreaElement>("excludePatterns").value = settings.exclude_patterns.join("\n");
+  element<HTMLInputElement>("bandwidthLimit").value = String(settings.bandwidth_limit_kib);
+  element<HTMLInputElement>("scheduleInterval").value = String(settings.schedule_interval_minutes);
+  element<HTMLInputElement>("password").value = "";
+  setDirty(false);
+}
+
+function renderActivityList() {
+  if (!snapshot) return;
+  const items = activityFilter === "failed" ? snapshot.failed : snapshot.activity;
+  element("activityList").innerHTML = activityMarkup(items, activityFilter === "failed" ? "No failures" : "No activity yet", activityFilter === "failed" ? "Sync is running without issues." : "Start sync to see change history.");
+}
+
+function navigate(next: Page) {
+  page = next;
+  document.querySelectorAll<HTMLElement>("[data-view]").forEach((view) => view.classList.toggle("active", view.dataset.view === page));
+  document.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.classList.toggle("active", button.dataset.page === page));
+}
+
+function setDirty(dirty: boolean) {
+  const form = element<HTMLFormElement>("settingsForm");
+  form.dataset.dirty = String(dirty);
+  element("saveBar").dataset.dirty = String(dirty);
+  element("saveTitle").textContent = dirty ? "Unsaved changes" : "Settings saved";
+  element("saveHint").textContent = dirty ? "Save to apply the new configuration." : "NoDrive is using this configuration.";
+  element<HTMLButtonElement>("saveButton").disabled = !dirty || saving;
+}
+
+function showAlert(message: string) {
+  element("alertText").textContent = message;
+  element("globalAlert").classList.remove("hidden");
+}
+
+function hideAlert() { element("globalAlert").classList.add("hidden"); }
+function toast(message: string) {
+  const value = element("toast");
+  value.textContent = message;
+  value.classList.add("show");
+  window.setTimeout(() => value.classList.remove("show"), 2800);
+}
+
+async function run(action: () => Promise<void>, errorPrefix: string) {
+  try { hideAlert(); await action(); }
+  catch (error) { showAlert(`${errorPrefix}: ${String(error)}`); }
+}
+
+async function toggleSync() {
+  await run(async () => render(await invoke<Snapshot>("toggle_sync")), "Could not change sync status");
+}
+
+async function retrySync() {
+  await run(async () => { await invoke("retry_sync"); render(await invoke<Snapshot>("get_snapshot")); toast("Sync scheduled now"); }, "Could not retry sync");
+}
+
+let confirmResolve: ((value: boolean) => void) | null = null;
+const RESET_PHRASE = "RESET";
+
+function askConfirm(): Promise<boolean> {
+  const input = element<HTMLInputElement>("confirmPhrase");
+  input.value = "";
+  syncConfirmPhrase();
+  element("confirmBackdrop").classList.remove("hidden");
+  input.focus();
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+
+function syncConfirmPhrase() {
+  element<HTMLButtonElement>("confirmAccept").disabled = element<HTMLInputElement>("confirmPhrase").value.trim() !== RESET_PHRASE;
+}
+
+function closeConfirm(value: boolean) {
+  if (value && element<HTMLButtonElement>("confirmAccept").disabled) return;
+  element("confirmBackdrop").classList.add("hidden");
+  const resolve = confirmResolve;
+  confirmResolve = null;
+  resolve?.(value);
+}
+
+async function resetClient() {
+  if (!(await askConfirm())) return;
+  await run(async () => { render(await invoke<Snapshot>("reset_client")); navigate("settings"); toast("Client reset to factory settings"); }, "Could not reset client");
+}
+
+async function clearActivity() {
+  await run(async () => { render(await invoke<Snapshot>("clear_activity")); toast("Activity cleared"); }, "Could not clear activity");
+}
+
+async function openFolder() { await run(() => invoke("open_sync_folder"), "Could not open folder"); }
+
+const listValue = (id: string) => element<HTMLTextAreaElement>(id).value.split(/[\n,]/).map((value) => value.trim()).filter(Boolean);
+
+async function saveSettings(event: SubmitEvent) {
+  event.preventDefault();
+  const form = event.currentTarget as HTMLFormElement;
+  if (!form.reportValidity()) return;
+  saving = true;
+  element<HTMLButtonElement>("saveButton").disabled = true;
+  element("saveButton").textContent = "Saving…";
+  await run(async () => {
+    const value = await invoke<Snapshot>("save_settings", {
+      serverUrl: element<HTMLInputElement>("serverUrl").value.trim(),
+      syncFolder: element<HTMLInputElement>("syncFolder").value.trim(),
+      password: element<HTMLInputElement>("password").value,
+      startWithWindows: element<HTMLInputElement>("startWithWindows").checked,
+      includeRoots: listValue("includeRoots"),
+      excludePatterns: listValue("excludePatterns"),
+      bandwidthLimitKib: Number(element<HTMLInputElement>("bandwidthLimit").value),
+      scheduleIntervalMinutes: Number(element<HTMLInputElement>("scheduleInterval").value),
+    });
+    render(value);
+    setDirty(false);
+    toast("Settings saved successfully");
+  }, "Could not save settings");
+  saving = false;
+  element("saveButton").textContent = "Save settings";
+  element<HTMLButtonElement>("saveButton").disabled = element<HTMLFormElement>("settingsForm").dataset.dirty !== "true";
+}
+
+async function testConnection() {
+  const button = element<HTMLButtonElement>("testButton");
+  const result = element("testResult");
+  button.disabled = true;
+  button.textContent = "Testing…";
+  result.textContent = "";
+  await run(async () => {
+    const password = element<HTMLInputElement>("password").value;
+    await invoke("test_connection", { serverUrl: element<HTMLInputElement>("serverUrl").value.trim(), password });
+    result.innerHTML = `<span class="ico">${icon("check")}</span>Server reachable, password matches, sync access confirmed`;
+    result.className = "test-result success";
+  }, "Connection test failed");
+  button.disabled = false;
+  button.textContent = "Test connection";
+}
+
+document.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.page as Page)));
+document.querySelectorAll<HTMLButtonElement>("[data-go]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.go as Page)));
+document.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((button) => button.addEventListener("click", () => {
+  activityFilter = button.dataset.filter as "all" | "failed";
+  document.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((item) => item.classList.toggle("active", item === button));
+  renderActivityList();
+}));
+
+element("syncButton").addEventListener("click", toggleSync);
+element("retryButton").addEventListener("click", retrySync);
+element("activityRetryButton").addEventListener("click", retrySync);
+element("clearActivityButton").addEventListener("click", clearActivity);
+element("resetClientButton").addEventListener("click", resetClient);
+element("confirmCancel").addEventListener("click", () => closeConfirm(false));
+element("confirmAccept").addEventListener("click", () => closeConfirm(true));
+element("confirmPhrase").addEventListener("input", syncConfirmPhrase);
+element("confirmPhrase").addEventListener("keydown", (event) => {
+  if ((event as KeyboardEvent).key === "Enter") { event.preventDefault(); closeConfirm(true); }
+});
+element("confirmBackdrop").addEventListener("click", (event) => { if (event.target === element("confirmBackdrop")) closeConfirm(false); });
+document.addEventListener("keydown", (event) => {
+  if (confirmResolve === null) return;
+  if (event.key === "Escape") { event.preventDefault(); closeConfirm(false); }
+  if (event.key === "Tab") {
+    const focusable = [element("confirmPhrase"), element("confirmCancel"), element("confirmAccept")];
+    const index = focusable.indexOf(document.activeElement as HTMLElement);
+    event.preventDefault();
+    focusable[(index + (event.shiftKey ? focusable.length - 1 : 1)) % focusable.length].focus();
+  }
+});
+element("openFolderButton").addEventListener("click", openFolder);
+element("conflictFolderButton").addEventListener("click", openFolder);
+element("openLogButton").addEventListener("click", () => run(() => invoke("open_log"), "Could not open log"));
+element("dismissAlert").addEventListener("click", hideAlert);
+element("settingsForm").addEventListener("submit", saveSettings);
+element("settingsForm").addEventListener("input", () => setDirty(true));
+element("testButton").addEventListener("click", testConnection);
+element("showPassword").addEventListener("click", () => {
+  const input = element<HTMLInputElement>("password");
+  input.type = input.type === "password" ? "text" : "password";
+  element("showPassword").innerHTML = icon(input.type === "password" ? "eye" : "eyeOff");
+  element("showPassword").setAttribute("aria-label", input.type === "password" ? "Show password" : "Hide password");
+});
+
+function renderTheme() {
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  element("themeIcon").innerHTML = dark ? icon("sun") : icon("moon");
+  element("themeLabel").textContent = dark ? "Light mode" : "Dark mode";
+  element("themeButton").setAttribute("aria-label", dark ? "Switch to light mode" : "Switch to dark mode");
+}
+
+element("themeButton").addEventListener("click", () => {
+  dark = !dark;
+  localStorage.setItem("theme", dark ? "dark" : "light");
+  renderTheme();
+});
+renderTheme();
+
+async function initialize() {
+  await listen<Snapshot>("state-changed", (event) => render(event.payload));
+  await run(async () => render(await invoke<Snapshot>("get_snapshot")), "NoDrive failed to load");
+  try {
+    const info = await invoke<BuildInfo>("build_info");
+    const stamp = element("buildStamp");
+    stamp.textContent = `v${info.version} · build ${info.build}`;
+    stamp.title = `Version ${info.version}, build ${info.build}`;
+  } catch {
+    element("buildStamp").textContent = "";
+  }
+}
+
+void initialize();

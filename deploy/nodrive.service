@@ -1,0 +1,28 @@
+[Unit]
+Description=NoDrive personal file server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=nodrive
+Group=nodrive
+StateDirectory=nodrive
+StateDirectoryMode=0700
+Environment=LISTEN_ADDR=127.0.0.1:1325
+Environment=DATA_DIR=/var/lib/nodrive/data
+Environment=STATE_DIR=/var/lib/nodrive/state
+Environment=WEB_DIR=/opt/nodrive/web
+# Must exist, be root-owned, mode 0600, and contain NODRIVE_PASSWORD=...
+EnvironmentFile=/etc/nodrive/nodrive.env
+ExecStart=/opt/nodrive/nodrive-server
+Restart=on-failure
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nodrive
+
+[Install]
+WantedBy=multi-user.target

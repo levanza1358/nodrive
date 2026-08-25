@@ -1,0 +1,2 @@
+C:\Users\Levanza\Documents\project\nodrive\desktop\publish\NoDrive.pdb
+C:\Users\Levanza\Documents\project\nodrive\desktop\publish\NoDrive.exe
