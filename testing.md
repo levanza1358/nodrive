@@ -20,7 +20,7 @@ Build the Windows release and installers with:
 npm run tauri --prefix desktop-tauri -- build
 ```
 
-Rust tests cover URL/HTTPS validation, safe paths, endpoint encoding, hashing, old-settings compatibility, selective-sync filtering, global limiting, partial downloads, directory manifests, setting validation, activity deduplication and capping, transfer progress percentages, server-side delete detection, case-preserving delete paths, factory defaults, new-binding detection, and the empty-folder requirement. Go tests cover authentication, v1 conditional mutations, persistence, directory tombstones, resumable uploads, unlimited and capped upload sizes, atomic batch rollback, recycle/restore, versions, search, stats, and protected share links.
+Rust tests cover URL/HTTPS validation, safe paths, endpoint encoding, hashing, old-settings compatibility, selective-sync filtering, global limiting, partial downloads, directory manifests, setting validation, activity deduplication and capping, transfer progress percentages, server-side delete detection, case-preserving delete paths, factory defaults, new-binding detection, and the empty-folder requirement. Go tests cover authentication, v1 conditional mutations, persistence, directory tombstones, resumable uploads, unlimited and capped upload sizes, atomic batch rollback, recycle/restore, versions, search, stats, and protected share links. Startup also verifies trash auto-purge: entries older than 30 days are purged permanently while legacy entries without a timestamp are kept.
 
 Scenario scripts spin up an isolated server on a spare port with a temporary `DATA_DIR`, assert over
 HTTP, and clean up after themselves:

@@ -174,4 +174,5 @@ Conditional mutation protects against stale writes. If both local and server con
 - Transfers run on the blocking background sync worker, never the UI thread.
 - Empty directories are represented durably and synchronized.
 - Portable directory presence is synchronized; ACL, owner, alternate streams, and platform-specific attributes are not.
+- The incremental cycle hashes only files that are new or have no remote version; an in-place edit that keeps the same byte length is picked up by the next full reconcile, which runs on schedule and at startup.
 - A server backup remains required. Recycle bin and version history are not substitutes for off-host backup.

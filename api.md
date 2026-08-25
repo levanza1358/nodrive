@@ -51,7 +51,7 @@ NoDrive follows the Google Drive trash model: an item enters the bin when it is 
 directly, and children of a deleted folder are recycled implicitly instead of being listed
 on their own.
 
-- `GET /recycle` — returns `{"files":[ENTRY]}` where each entry is `{path, version, size, is_directory, modified_at}`. Only explicitly trashed items are listed, folders first, so deleting one folder yields one entry rather than one per file inside it.
+- `GET /recycle` — returns `{"files":[ENTRY]}` where each entry is `{path, version, size, is_directory, modified_at}`. Only explicitly trashed items are listed, folders first, so deleting one folder yields one entry rather than one per file inside it. Files deleted by a syncing client (implicit, with retained versions and no recycled ancestor) are listed as well, so desktop deletes stay restorable from the web Trash.
 - `POST /recycle` — restore with body `{"path":"file or folder"}`. Restoring a folder recreates the whole subtree: nested directories are made again and every recycled file below is restored from its newest version. Parent folder tombstones are cleared so restored items are listed again. Responds with `{path, version, is_directory}`.
 - `DELETE /recycle?path=file or folder` — permanently remove recycle state and retained versions. For a folder this purges the archives of every recycled file below it.
 
@@ -112,9 +112,15 @@ Current content is archived before overwrite, delete, and rename. Restoring a re
 
 Tokens contain 32 random bytes encoded URL-safe. Invalid, expired, exhausted, password-mismatched, deleted-file, and unknown shares all return `404`. Prefer the header for passwords because query parameters may appear in logs and browser history.
 
+Password-protected shares are rate limited: after ten wrong passwords a token is blocked for one minute (`429 rate_limited`). Successful downloads reset the counter.
+
 ## Legacy change feed
 
 `GET /sync/changes?since=RFC3339` remains available for older clients.
+
+## Security headers
+
+Every response carries `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and a restrictive `Content-Security-Policy` (`default-src 'self'`, inline styles allowed, no framing).
 
 ## Error shape
 
