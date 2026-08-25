@@ -310,7 +310,11 @@ function toast(message: string) {
 
 async function run(action: () => Promise<void>, errorPrefix: string) {
   try { hideAlert(); await action(); }
-  catch (error) { showAlert(`${errorPrefix}: ${String(error)}`); }
+  catch (error) {
+    const text = String(error).replace(/^Error:\s*/, "").trim();
+    const friendly = /^(Server |Sign-in|Could not|Connection|Transfer|Item |Unexpected|File |Cannot|Saved |Session )/.test(text);
+    showAlert(friendly ? text : `${errorPrefix}. ${text.charAt(0).toLowerCase()}${text.slice(1)}`);
+  }
 }
 
 async function toggleSync() {

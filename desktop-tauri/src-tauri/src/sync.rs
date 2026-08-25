@@ -146,18 +146,68 @@ fn auth_default() -> bool {
     true
 }
 
+// net_error turns a transport failure into something a person can act on. reqwest's own text
+// leaks URLs and internal wording ("error sending request for url (...)"), which reads like a
+// crash report rather than a status.
+fn net_error(e: reqwest::Error) -> String {
+    if e.is_timeout() {
+        return "Server not responding. It may be busy or the network is slow.".into();
+    }
+    if e.is_connect() {
+        return "Server unreachable. Check that it is running and the address in Settings is correct.".into();
+    }
+    if e.is_request() || e.is_builder() {
+        return "Could not send the request. Check the server address in Settings.".into();
+    }
+    if e.is_body() || e.is_decode() {
+        return "Transfer interrupted. NoDrive will retry.".into();
+    }
+    "Connection lost. NoDrive will retry.".into()
+}
+
+// http_error explains a rejected response in plain words instead of a bare status line.
+fn http_error(e: reqwest::Error) -> String {
+    match e.status().map(|s| s.as_u16()) {
+        Some(401) | Some(403) => "Sign-in expired. NoDrive will sign in again.".into(),
+        Some(404) => "Item no longer on the server.".into(),
+        Some(409) | Some(412) => "Item changed on the server. NoDrive will sync the newer copy.".into(),
+        Some(413) => "File is larger than the server allows.".into(),
+        Some(429) => "Server is rate limiting requests. NoDrive will slow down and retry.".into(),
+        Some(507) => "Server is out of storage space.".into(),
+        Some(code) if code >= 500 => "Server error. NoDrive will retry.".into(),
+        _ => "Server rejected the request.".into(),
+    }
+}
+
+// body_error covers a reply that arrived but could not be understood.
+fn body_error(_: reqwest::Error) -> String {
+    "Unexpected reply from the server. Check that the address points to NoDrive.".into()
+}
+
+// status_message describes a raw status code for the few places that inspect one directly.
+fn status_message(code: u16) -> String {
+    match code {
+        401 | 403 => "Sign-in expired. NoDrive will sign in again.".into(),
+        404 => "Item no longer on the server.".into(),
+        409 | 412 => "Item changed on the server. NoDrive will sync the newer copy.".into(),
+        413 => "File is larger than the server allows.".into(),
+        429 => "Server is rate limiting requests. NoDrive will slow down and retry.".into(),
+        507 => "Server is out of storage space.".into(),
+        c if c >= 500 => "Server error. NoDrive will retry.".into(),
+        _ => "Server rejected the request.".into(),
+    }
+}
 fn login(client: &Client, server_url: &str, password: &str) -> Result<String, String> {
     let resp = client
         .post(endpoint(server_url, "api/login"))
         .json(&serde_json::json!({"password": password}))
         .send()
-        .map_err(|e| format!("cannot reach server: {e}"))?;
+        .map_err(net_error)?;
     let status = resp.status();
     if status.is_success() {
-        return resp
-            .json::<Login>()
-            .map(|x| x.token)
-            .map_err(|e| e.to_string());
+        return resp.json::<Login>().map(|x| x.token).map_err(|_| {
+            "Unexpected reply from the server. Check that the address points to NoDrive.".into()
+        });
     }
     let detail = resp
         .json::<serde_json::Value>()
@@ -166,19 +216,17 @@ fn login(client: &Client, server_url: &str, password: &str) -> Result<String, St
             v.get("message")
                 .or_else(|| v.get("error"))
                 .and_then(|m| m.as_str().map(str::to_owned))
-        })
-        .unwrap_or_else(|| status.to_string());
+        });
     if status.as_u16() == 401 {
-        return Err(format!(
-            "login failed: password is incorrect — update it in Settings ({detail})"
-        ));
+        return Err("Sign-in failed: the password does not match. Update it in Settings.".into());
     }
     if status.as_u16() == 429 {
-        return Err(format!(
-            "login temporarily blocked after too many failed attempts — wait a minute, then fix the password in Settings ({detail})"
-        ));
+        return Err("Sign-in is temporarily blocked after too many attempts. Wait a minute, then try again.".into());
     }
-    Err(format!("login failed: {detail}"))
+    Err(match detail {
+        Some(d) => format!("Sign-in failed: {d}"),
+        None => status_message(status.as_u16()),
+    })
 }
 #[derive(Deserialize)]
 struct Upload {
@@ -639,8 +687,8 @@ fn load_state(settings: &Settings) -> Result<SyncState, String> {
     if !path.exists() {
         return Ok(SyncState::default());
     }
-    serde_json::from_slice(&fs::read(path).map_err(|e| e.to_string())?)
-        .map_err(|e| format!("Invalid durable sync state: {e}"))
+    serde_json::from_slice(&fs::read(path).map_err(|_| String::from("Could not read the sync state file."))?)
+        .map_err(|_| String::from("Saved sync state is damaged. NoDrive will rebuild it."))
 }
 
 fn save_state(settings: &Settings, state: &SyncState) -> Result<(), String> {
@@ -824,9 +872,9 @@ pub fn test_url(server_url: &str, password: &str) -> Result<(), String> {
     client
         .get(endpoint(&settings.server_url, "api/health"))
         .send()
-        .map_err(|e| format!("cannot reach server: {e}"))?
+        .map_err(net_error)?
         .error_for_status()
-        .map_err(|e| e.to_string())?;
+        .map_err(http_error)?;
     let auth_enabled = client
         .get(endpoint(&settings.server_url, "api/config"))
         .send()
@@ -845,7 +893,7 @@ pub fn test_url(server_url: &str, password: &str) -> Result<(), String> {
         .get(endpoint(&settings.server_url, "api/v1/manifest"))
         .header(AUTHORIZATION, format!("Bearer {token}"))
         .send()
-        .map_err(|e| format!("cannot reach server: {e}"))?
+        .map_err(net_error)?
         .status();
     if status.as_u16() == 401 {
         return Err("password accepted but the session token was rejected: server may have restarted, try again".into());
@@ -892,11 +940,11 @@ fn full_reconcile(
         .get(endpoint(&settings.server_url, "api/v1/manifest"))
         .header(AUTHORIZATION, auth)
         .send()
-        .map_err(|e| e.to_string())?
+        .map_err(net_error)?
         .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(http_error)?
         .json::<Manifest>()
-        .map_err(|e| e.to_string())?;
+        .map_err(body_error)?;
     let limiter = BandwidthLimiter::new(settings.bandwidth_limit_kib);
     let mut local_dirs = BTreeMap::new();
     let mut local = BTreeMap::new();
@@ -909,7 +957,7 @@ fn full_reconcile(
         let rel = entry
             .path()
             .strip_prefix(root)
-            .map_err(|e| e.to_string())?
+            .map_err(|_| String::from("File is outside the sync folder."))?
             .to_string_lossy()
             .replace('\\', "/");
         if entry
@@ -1120,9 +1168,9 @@ fn incremental_reconcile(
         .get(endpoint(&settings.server_url, &format!("api/v1/changes?after={}", state.cursor)))
         .header(AUTHORIZATION, auth)
         .send()
-        .map_err(|e| e.to_string())?
+        .map_err(net_error)?
         .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(http_error)?
         .json()
         .map_err(|e| e.to_string())?;
     for ch in &changes_resp.changes {
@@ -1202,7 +1250,7 @@ fn incremental_reconcile(
         let rel = entry
             .path()
             .strip_prefix(root)
-            .map_err(|e| e.to_string())?
+            .map_err(|_| String::from("File is outside the sync folder."))?
             .to_string_lossy()
             .replace('\\', "/");
         if entry
@@ -1383,11 +1431,11 @@ fn sync_directories(
             .header(AUTHORIZATION, auth)
             .json(&serde_json::json!({"path": path}))
             .send()
-            .map_err(|e| e.to_string())?
+            .map_err(net_error)?
             .error_for_status()
-            .map_err(|e| e.to_string())?
+            .map_err(http_error)?
             .json::<FolderMutation>()
-            .map_err(|e| e.to_string())?;
+            .map_err(body_error)?;
         state.directories.insert(key.clone(), created.version);
         push(shared, app, "Info", "Upload", path, "Folder created remotely");
     }
@@ -1416,13 +1464,13 @@ fn delete_remote_folder(
         .header(AUTHORIZATION, auth)
         .header(IF_MATCH, format!("\"{version}\""))
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(net_error)?;
     let code = response.status().as_u16();
     if code == 412 {
         return Ok(false);
     }
     if !response.status().is_success() && code != 404 {
-        return Err(format!("Folder delete failed: {}", response.status()));
+        return Err(status_message(response.status().as_u16()));
     }
     Ok(true)
 }
@@ -1475,7 +1523,7 @@ fn upload(
         .header(AUTHORIZATION, a)
         .json(&body)
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(net_error)?;
     let uploaded = if response.status().as_u16() == 404 {
         upload_legacy(
             c,
@@ -1490,9 +1538,9 @@ fn upload(
     } else {
         let session = response
             .error_for_status()
-            .map_err(|e| e.to_string())?
+            .map_err(http_error)?
             .json::<UploadSession>()
-            .map_err(|e| e.to_string())?;
+            .map_err(body_error)?;
         let reporter = Reporter::new(shared, app, "Upload", p, session.offset, Some(size));
         upload_resumable(c, a, s, &path, &session, v, limiter, reporter)?
     };
@@ -1564,9 +1612,9 @@ fn upload_legacy(
         q.header(IF_NONE_MATCH, "*")
     };
     q.send()
-        .map_err(|e| e.to_string())?
+        .map_err(net_error)?
         .error_for_status()
-        .map_err(|e| e.to_string())?
+        .map_err(http_error)?
         .json::<Upload>()
         .map_err(|e| e.to_string())
 }
@@ -1613,13 +1661,13 @@ fn upload_resumable(
         }
         let response = request
             .send()
-            .map_err(|e| e.to_string())?
+            .map_err(net_error)?
             .error_for_status()
-            .map_err(|e| e.to_string())?;
+            .map_err(http_error)?;
         offset = end + 1;
         reporter.advance(n);
         if offset == size {
-            return response.json::<Upload>().map_err(|e| e.to_string());
+            return response.json::<Upload>().map_err(body_error);
         }
     }
     Err("Upload did not complete".into())
@@ -1741,7 +1789,7 @@ fn rename_remote(
         .header(AUTHORIZATION, a)
         .json(&serde_json::json!({"from": from, "to": to, "version": version}))
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(net_error)?;
     if !res.status().is_success() {
         return Ok(None);
     }
@@ -1829,7 +1877,7 @@ fn delete_remote(
         .header(AUTHORIZATION, a)
         .header(IF_MATCH, format!("\"{}\"", r.version))
         .send()
-        .map_err(|e| e.to_string())?;
+        .map_err(net_error)?;
     let code = res.status().as_u16();
     // A stale baseline version cannot be repaired by retrying: drop the entry and let the
     // next reconcile rebuild it from the server instead of failing the whole cycle forever.
@@ -1846,7 +1894,7 @@ fn delete_remote(
         return Ok(());
     }
     if !res.status().is_success() {
-        return Err(format!("Delete failed: {}", res.status()));
+        return Err(status_message(res.status().as_u16()));
     }
     st.baseline.remove(k);
     push(shared, app, "Info", "Delete", p, "Deleted remotely");
