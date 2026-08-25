@@ -185,6 +185,10 @@ fn body_error(_: reqwest::Error) -> String {
 }
 
 // status_message describes a raw status code for the few places that inspect one directly.
+fn is_precondition_failed(error: &str) -> bool {
+    error == status_message(412)
+}
+
 fn status_message(code: u16) -> String {
     match code {
         401 | 403 => "Sign-in expired. NoDrive will sign in again.".into(),
@@ -1095,10 +1099,20 @@ fn full_reconcile(
                     client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
                 )?;
             }
-            (Some(_), Some((p, h)), Some((_, r)), true, false) if !r.deleted => upload(
-                client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key, shared,
-                app, &limiter,
-            )?,
+            (Some(_), Some((p, h)), Some((rp, r)), true, false) if !r.deleted => {
+                if let Err(error) = upload(
+                    client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key, shared,
+                    app, &limiter,
+                ) {
+                    if !is_precondition_failed(&error) {
+                        return Err(error);
+                    }
+                    conflict(root, &p, shared, app)?;
+                    download(
+                        client, auth, settings, root, &rp, &r, &mut state, key, shared, app, &limiter,
+                    )?;
+                }
+            },
             (Some(_), None, Some((p, r)), true, false) if !r.deleted => delete_remote(
                 client, auth, settings, &p, &r, &mut state, key, shared, app,
             )?,
@@ -1265,15 +1279,7 @@ fn incremental_reconcile(
         }
         if entry.file_type().is_file() {
             let key = rel.to_lowercase();
-            let b = state.baseline.get(&key);
-            // A tracked entry with a remote version is synced by reconcile; only untracked or
-            // never-uploaded files need hashing here.
-            let changed = match b {
-                Some(b) => !has_remote_content(b),
-                None => true,
-            };            if changed {
-                local.insert(key, (rel, hash(entry.path())?));
-            }
+            local.insert(key, (rel, hash(entry.path())?));
         }
     }
     for (key, (p, h)) in &local {
@@ -1302,7 +1308,22 @@ fn incremental_reconcile(
         }
         if upload_needed && !r_deleted {
             let version = r_opt.map(|c| c.version.as_str());
-            upload(client, auth, settings, root, p, h, version, &mut state, key, shared, app, &limiter)?;
+            if let Err(error) = upload(client, auth, settings, root, p, h, version, &mut state, key, shared, app, &limiter) {
+                if !is_precondition_failed(&error) {
+                    return Err(error);
+                }
+                if let Some(r) = r_opt {
+                    conflict(root, p, shared, app)?;
+                    let remote = Remote {
+                        version: r.version.clone(),
+                        hash: r.hash.clone(),
+                        size: -1,
+                        deleted: false,
+                        is_directory: r.is_directory,
+                    };
+                    download(client, auth, settings, root, &r.path, &remote, &mut state, key, shared, app, &limiter)?;
+                }
+            }
         }
     }
     // Detect locally deleted files
