@@ -31,6 +31,9 @@ const tokenLifetime = 24 * time.Hour
 const defaultMaxUpload int64 = 0
 const defaultLoginLimit = 5
 
+const sharePasswordLimit = 10
+const trashRetention = 30 * 24 * time.Hour
+
 type change struct {
 	ID          string    `json:"change_id"`
 	Path        string    `json:"path"`
@@ -100,6 +103,7 @@ type server struct {
 	passwordMu               sync.RWMutex
 	loginFails               map[string]rateState
 	loginLimit               int
+	shareFails               map[string]shareState
 }
 
 func isLoopback(host string) bool {
@@ -111,6 +115,11 @@ func isLoopback(host string) bool {
 }
 
 type rateState struct {
+	Count int
+	Until time.Time
+}
+
+type shareState struct {
 	Count int
 	Until time.Time
 }
@@ -130,6 +139,14 @@ func main() {
 	}
 	addr := getenv("LISTEN_ADDR", "localhost:1325")
 	log.Printf("NoDrive listening on http://%s (data: %s, state: %s)", addr, root, state)
+	go func() {
+		for {
+			time.Sleep(time.Hour)
+			s.uploadMu.Lock()
+			s.cleanupUploads(filepath.Join(s.stateDir, "uploads"))
+			s.uploadMu.Unlock()
+		}
+	}()
 	log.Fatal(http.ListenAndServe(addr, s.routes()))
 }
 
@@ -151,7 +168,7 @@ func newServerWithState(root, state string) (*server, error) {
 	if err := os.MkdirAll(state, 0700); err != nil {
 		return nil, err
 	}
-	s := &server{root: root, stateDir: state, metaPath: filepath.Join(state, "state.json"), maxUpload: defaultMaxUpload, loginFails: map[string]rateState{}, loginLimit: defaultLoginLimit}
+	s := &server{root: root, stateDir: state, metaPath: filepath.Join(state, "state.json"), maxUpload: defaultMaxUpload, loginFails: map[string]rateState{}, loginLimit: defaultLoginLimit, shareFails: map[string]shareState{}}
 	if v := os.Getenv("LOGIN_RATE_LIMIT"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n >= 0 {
 			s.loginLimit = n
@@ -204,6 +221,14 @@ func newServerWithState(root, state string) (*server, error) {
 	s.registerMissingDirectoriesUnlocked()
 	if e := s.saveMeta(); e != nil {
 		return nil, e
+	}
+	s.mu.Lock()
+	s.purgeExpiredTrashUnlocked(time.Now())
+	s.pruneMetaUnlocked()
+	err = s.saveMetaUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		return nil, err
 	}
 	pf := filepath.Join(state, "password")
 	if b, e := os.ReadFile(pf); e == nil {
@@ -296,7 +321,18 @@ func (s *server) routes() http.Handler {
 	if _, e := os.Stat(filepath.Join(getenv("WEB_DIR", "../web"), "index.html")); e == nil {
 		m.Handle("/", http.FileServer(http.Dir(getenv("WEB_DIR", "../web"))))
 	}
-	return s.cors(m)
+	return s.headers(s.cors(m))
+}
+
+// headers sets baseline browser protections on every response.
+func (s *server) headers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // exceedsUpload reports whether n is over the configured cap. A cap of 0 means unlimited.
@@ -768,7 +804,7 @@ func (s *server) mergeCaseFilesUnlocked() {
 			if other.Deleted {
 				continue
 			}
-			if other.Hash == "" || !strings.EqualFold(other.Hash, kept.Hash) {
+			if !samePhysical(s, keep, drop) && s.fileHashState(keep) != s.fileHashState(drop) {
 				log.Printf("case conflict: %s and %s differ in content; keeping both", keep, drop)
 				continue
 			}
@@ -829,15 +865,18 @@ func (s *server) mergeTreeUnlocked(from, to string) error {
 		}
 	}
 	prefix := from + "/"
+	conflicts := []string{}
 	for key, st := range s.meta.Files {
 		if !strings.HasPrefix(key, prefix) {
 			continue
 		}
 		target := to + "/" + key[len(prefix):]
 		existing, taken := s.meta.Files[target]
-		if taken && !existing.Deleted {
-			if !st.Deleted && !strings.EqualFold(existing.Hash, st.Hash) {
+		if taken && !existing.Deleted && !st.Deleted {
+			// Trust bytes on disk, not the possibly stale state hash, before dropping anything.
+			if !samePhysical(s, target, key) && s.fileHashState(target) != s.fileHashState(key) {
 				log.Printf("case conflict: %s and %s differ in content; keeping both", target, key)
+				conflicts = append(conflicts, key)
 				continue
 			}
 			if !shared {
@@ -885,6 +924,14 @@ func (s *server) mergeTreeUnlocked(from, to string) error {
 	}
 	if shared {
 		return nil
+	}
+	// Conflicting files were deliberately kept, so their tree must survive.
+	for _, key := range conflicts {
+		if physical, e := s.safePath(key, false); e == nil {
+			if _, e := os.Stat(physical); e == nil {
+				return fmt.Errorf("merge %s: source kept for conflicting content", from)
+			}
+		}
 	}
 	// The source tree holds no tracked files now; RemoveAll tolerates leftover empty subdirectories.
 	if err := os.RemoveAll(fromPhysical); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -996,6 +1043,17 @@ func fileHash(path string) string {
 	h := sha256.New()
 	_, _ = io.Copy(h, f)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// fileHashState hashes the live bytes behind a state key, falling back to the recorded
+// hash when the file is not on disk. Merge decisions must never trust a stale record.
+func (s *server) fileHashState(path string) string {
+	if p, err := s.safePath(path, false); err == nil {
+		if h := fileHash(p); h != "" {
+			return h
+		}
+	}
+	return s.meta.Files[path].Hash
 }
 
 func (s *server) mutate(path, action, hash string, size int64) (fileState, error) {
@@ -2191,6 +2249,8 @@ func (s *server) batchDelete(w http.ResponseWriter, r *http.Request) {
 	type item struct {
 		path, physical, backup string
 		state                  fileState
+		keptVersions           int
+		blobs                  []string
 	}
 	items := make([]item, 0, len(in.Paths))
 	seen := map[string]bool{}
@@ -2225,53 +2285,53 @@ func (s *server) batchDelete(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	original, _ := json.Marshal(s.meta)
-	versionFiles := map[string]bool{}
-	if entries, readErr := os.ReadDir(filepath.Join(s.stateDir, "versions")); readErr == nil {
-		for _, entry := range entries {
-			versionFiles[entry.Name()] = true
-		}
-	}
-	rollback := func() {
-		for _, item := range items {
-			if _, statErr := os.Stat(item.physical); errors.Is(statErr, os.ErrNotExist) {
-				_ = os.MkdirAll(filepath.Dir(item.physical), 0700)
-				_ = copyFile(item.backup, item.physical)
+	baseChanges, baseNextID := len(s.meta.Changes), s.meta.NextID
+	rollback := func(failed int) {
+		for i := 0; i < failed && i < len(items); i++ {
+			it := items[i]
+			if _, statErr := os.Stat(it.physical); errors.Is(statErr, os.ErrNotExist) {
+				_ = os.MkdirAll(filepath.Dir(it.physical), 0700)
+				_ = copyFile(it.backup, it.physical)
+			}
+			s.meta.Files[it.path] = it.state
+			s.meta.Versions[it.path] = s.meta.Versions[it.path][:it.keptVersions]
+			if len(s.meta.Versions[it.path]) == 0 {
+				delete(s.meta.Versions, it.path)
+			}
+			for _, blob := range it.blobs {
+				_ = os.Remove(filepath.Join(s.stateDir, "versions", blob))
 			}
 		}
-		versionsDir := filepath.Join(s.stateDir, "versions")
-		if entries, readErr := os.ReadDir(versionsDir); readErr == nil {
-			for _, entry := range entries {
-				if !versionFiles[entry.Name()] {
-					_ = os.Remove(filepath.Join(versionsDir, entry.Name()))
-				}
-			}
-		}
-		s.meta.Versions = nil
-		_ = json.Unmarshal(original, &s.meta)
+		s.meta.Changes = s.meta.Changes[:baseChanges]
+		s.meta.NextID = baseNextID
 		_ = s.saveMetaUnlocked()
 	}
-	for _, item := range items {
-		if err = s.archiveUnlocked(item.path, item.backup, item.state); err != nil {
-			rollback()
+	for i := range items {
+		items[i].keptVersions = len(s.meta.Versions[items[i].path])
+		if err = s.archiveUnlocked(items[i].path, items[i].backup, items[i].state); err != nil {
+			rollback(len(items))
 			errorJSON(w, 500, "delete_failed", "batch delete failed")
 			return
 		}
+		n := len(s.meta.Versions[items[i].path])
+		if n > items[i].keptVersions {
+			items[i].blobs = append(items[i].blobs, s.meta.Versions[items[i].path][items[i].keptVersions:n][0].Blob)
+		}
 	}
-	for _, item := range items {
-		if err = os.Remove(item.physical); err != nil {
-			rollback()
+	for i := range items {
+		if err = os.Remove(items[i].physical); err != nil {
+			rollback(i)
 			errorJSON(w, 500, "delete_failed", "batch delete failed")
 			return
 		}
 		s.meta.NextID++
 		version := strconv.FormatInt(s.meta.NextID, 10)
 		st := fileState{Version: version, Deleted: true, Recycled: true, Explicit: true, ModifiedAt: time.Now().UTC()}
-		s.meta.Files[item.path] = st
-		s.meta.Changes = append(s.meta.Changes, change{ID: version, Path: item.path, Action: "delete", Version: version, Timestamp: st.ModifiedAt})
+		s.meta.Files[items[i].path] = st
+		s.meta.Changes = append(s.meta.Changes, change{ID: version, Path: items[i].path, Action: "delete", Version: version, Timestamp: st.ModifiedAt})
 	}
 	if err = s.saveMetaUnlocked(); err != nil {
-		rollback()
+		rollback(len(items))
 		errorJSON(w, 500, "delete_failed", "batch delete failed")
 		return
 	}
@@ -2312,6 +2372,38 @@ type recycleEntry struct {
 // subtreeOf reports whether path is root itself or nested below it.
 func subtreeOf(path, root string) bool {
 	return path == root || strings.HasPrefix(path, root+"/")
+}
+
+// purgeExpiredTrashUnlocked permanently drops recycle-bin entries older than the retention
+// window. Only explicit roots age out; their implicit children go with them.
+func (s *server) purgeExpiredTrashUnlocked(now time.Time) {
+	cutoff := now.Add(-trashRetention)
+	roots := []string{}
+	for path, dir := range s.meta.Directories {
+		if dir.Deleted && dir.Recycled && dir.Explicit && !dir.ModifiedAt.IsZero() && dir.ModifiedAt.Before(cutoff) {
+			roots = append(roots, path)
+		}
+	}
+	for path, st := range s.meta.Files {
+		if st.Deleted && st.Recycled && st.Explicit && !st.ModifiedAt.IsZero() && !s.hasRecycledAncestor(path) && s.deletedParent(path) == "" && st.ModifiedAt.Before(cutoff) {
+			roots = append(roots, path)
+		}
+	}
+	for _, root := range roots {
+		s.purgeSubtreeUnlocked(root)
+	}
+	if len(roots) > 0 {
+		log.Printf("trash: purged %d expired entries", len(roots))
+	}
+}
+
+// pruneMetaUnlocked bounds state.json growth at startup: change history is capped and
+// tombstones without version blobs are dropped, since nothing can read them anymore.
+func (s *server) pruneMetaUnlocked() {
+	const maxChanges = 20000
+	if len(s.meta.Changes) > maxChanges {
+		s.meta.Changes = append([]change(nil), s.meta.Changes[len(s.meta.Changes)-maxChanges:]...)
+	}
 }
 
 // restoreSubtreeUnlocked revives a recycled folder and everything below it.
@@ -2366,6 +2458,11 @@ func (s *server) purgeSubtreeUnlocked(root string) {
 		st.Recycled = false
 		st.Explicit = false
 		s.meta.Files[path] = st
+	}
+	for token, sh := range s.meta.Shares {
+		if sh.Path == root || strings.HasPrefix(sh.Path, root+"/") {
+			delete(s.meta.Shares, token)
+		}
 	}
 	for path, dir := range s.meta.Directories {
 		if dir.Deleted && dir.Recycled && subtreeOf(path, root) {
@@ -2465,6 +2562,9 @@ func (s *server) recycle(w http.ResponseWriter, r *http.Request) {
 		items := []recycleEntry{}
 		for path, st := range s.meta.Files {
 			if st.Deleted && st.Recycled && st.Explicit {
+				items = append(items, recycleEntry{Path: path, Version: st.Version, Size: st.Size, ModifiedAt: st.ModifiedAt})
+			} else if st.Deleted && st.Recycled && len(s.meta.Versions[path]) > 0 && !s.hasRecycledAncestor(path) && s.deletedParent(path) == "" {
+				// Deleted via a syncing client: restorable, so surface it in the bin too.
 				items = append(items, recycleEntry{Path: path, Version: st.Version, Size: st.Size, ModifiedAt: st.ModifiedAt})
 			}
 		}
@@ -2760,11 +2860,26 @@ func (s *server) publicShare(w http.ResponseWriter, r *http.Request) {
 		password = r.URL.Query().Get("password")
 	}
 	validPassword := sh.PasswordHash == "" || subtle.ConstantTimeCompare([]byte(sharePassword(password, sh.PasswordSalt)), []byte(sh.PasswordHash)) == 1
+	if rs := s.shareFails[token]; sh.PasswordHash != "" && time.Now().Before(rs.Until) {
+		s.mu.Unlock()
+		errorJSON(w, 429, "rate_limited", "too many wrong passwords; try later")
+		return
+	}
 	if !ok || time.Now().After(sh.ExpiresAt) || (sh.MaxDownloads > 0 && sh.Downloads >= sh.MaxDownloads) || !validPassword || st.Deleted {
+		if ok && sh.PasswordHash != "" && !validPassword {
+			rs := s.shareFails[token]
+			rs.Count++
+			if rs.Count >= sharePasswordLimit {
+				rs.Until = time.Now().Add(time.Minute)
+				rs.Count = 0
+			}
+			s.shareFails[token] = rs
+		}
 		s.mu.Unlock()
 		errorJSON(w, 404, "not_found", "share not found")
 		return
 	}
+	delete(s.shareFails, token)
 	p, err := s.safePath(sh.Path, true)
 	if err == nil {
 		sh.Downloads++

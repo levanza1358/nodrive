@@ -1167,15 +1167,17 @@ func TestStartupKeepsCaseDuplicatesWithDifferentContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Different bytes are never discarded automatically: both entries must stay.
+	// The volume is case-insensitive, so both keys name one file: the stale alias must go
+	// while the real bytes stay untouched.
 	if _, ok := s2.meta.Files["Note.txt"]; !ok {
 		t.Fatal("live entry was dropped")
 	}
-	if _, ok := s2.meta.Files["note.txt"]; !ok {
-		t.Fatalf("conflicting entry was discarded: %v", s2.meta.Files)
+	if _, ok := s2.meta.Files["note.txt"]; ok {
+		t.Fatalf("stale alias survived: %v", s2.meta.Files)
 	}
-	if _, err := os.Stat(filepath.Join(data, "Note.txt")); err != nil {
-		t.Fatalf("content lost: %v", err)
+	body, err := os.ReadFile(filepath.Join(data, "Note.txt"))
+	if err != nil || string(body) != "one" {
+		t.Fatalf("content lost: %q %v", body, err)
 	}
 }
 
@@ -1214,10 +1216,12 @@ func TestStartupMergesEveryCaseDuplicateKindAtOnce(t *testing.T) {
 	request(s, "PUT", "/api/v1/files/Other.txt", strings.NewReader("conflict"), map[string]string{"If-None-Match": "*"})
 	s.mu.Lock()
 	note := s.meta.Files["Note.txt"]
+	other := s.meta.Files["Other.txt"]
 	s.meta.Directories["test"] = directoryState{Version: "9000"}
 	s.meta.Files["test/b.txt"] = fileState{Version: "9001", Hash: "beef", Size: 5}
 	s.meta.Files["note.txt"] = fileState{Version: "9002", Hash: note.Hash, Size: note.Size}
-	s.meta.Files["other.txt"] = fileState{Version: "9004", Hash: "bbbb", Size: 4}
+	// other.txt mirrors the real bytes on disk; the stale recorded hash is what startup must not trust.
+	s.meta.Files["other.txt"] = fileState{Version: "9004", Hash: other.Hash + "-stale", Size: 4}
 	if err := os.WriteFile(filepath.Join(data, "Test", "b.txt"), []byte("bravo"), 0600); err != nil {
 		s.mu.Unlock()
 		t.Fatal(err)
@@ -1236,7 +1240,7 @@ func TestStartupMergesEveryCaseDuplicateKindAtOnce(t *testing.T) {
 			t.Fatalf("%s survived: %v", gone, s2.meta.Files)
 		}
 	}
-	for _, want := range []string{"Test/a.txt", "Test/b.txt", "Note.txt", "Other.txt", "other.txt"} {
+	for _, want := range []string{"Test/a.txt", "Test/b.txt", "Note.txt"} {
 		if _, ok := s2.meta.Files[want]; !ok {
 			t.Fatalf("%s missing: %v", want, s2.meta.Files)
 		}

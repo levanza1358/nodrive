@@ -1,0 +1,23 @@
+.HandleFunc("/api/files/download-zip", s.auth(s.downloadZip))
+	m.HandleFunc("/api/files/delete", s.auth(s.delete))
+	m.HandleFunc("/api/files/batch-delete", s.auth(s.batchDelete))
+	m.HandleFunc("/api/files/search", s.auth(s.search))
+	m.HandleFunc("/api/recycle", s.auth(s.recycle))
+	m.HandleFunc("/api/versions", s.auth(s.versions))
+	m.HandleFunc("/api/shares", s.auth(s.shares))
+	m.HandleFunc("/api/storage/stats", s.auth(s.storageStats))
+	m.HandleFunc("/api/activity", s.auth(s.activity))
+	m.HandleFunc("/api/public/share/", s.publicShare)
+	m.HandleFunc("/api/sync/changes", s.auth(s.changes))
+	m.HandleFunc("/api/config", s.config)
+	if _, e := os.Stat(filepath.Join(getenv("WEB_DIR", "../web"), "index.html")); e == nil {
+		m.Handle("/", http.FileServer(http.Dir(getenv("WEB_DIR", "../web"))))
+	}
+	return s.cors(m)
+}
+
+// exceedsUpload reports whether n is over the configured cap. A cap of 0 means unlimited.
+func (s *server) exceedsUpload(n int64) bool { return s.maxUpload > 0 && n > s.maxUpload }
+
+// uploadReader limits the body to the cap plus one byte so an oversized upload is detected
+// wi

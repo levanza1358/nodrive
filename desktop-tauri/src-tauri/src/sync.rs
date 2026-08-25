@@ -1218,14 +1218,12 @@ fn incremental_reconcile(
         if entry.file_type().is_file() {
             let key = rel.to_lowercase();
             let b = state.baseline.get(&key);
+            // A tracked entry with a remote version is synced by reconcile; only untracked or
+            // never-uploaded files need hashing here.
             let changed = match b {
-                Some(b) => {
-                    let size_ok = entry.metadata().map(|m| m.len()).unwrap_or(0) > 0;
-                    size_ok || !b.hash.is_empty()
-                }
+                Some(b) => !has_remote_content(b),
                 None => true,
-            };
-            if changed {
+            };            if changed {
                 local.insert(key, (rel, hash(entry.path())?));
             }
         }
