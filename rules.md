@@ -19,25 +19,11 @@ Aturan pengembangan, coding style, dan best practice untuk project **NoDrive**. 
 - **Testing**: Tulis unit test untuk setiap fungsi penting.
 - **Concurrency**: Gunakan goroutines dan channels dengan **hati-hati** (hindari race condition).
 
-### **1.3. C# (Desktop App)**
-- **Format Kode**: Gunakan **Allman style** untuk brace.
-  ```csharp
-  if (condition)
-  {
-      // code
-  }
-  ```
-- **Naming**: Gunakan **PascalCase** untuk class/method, **camelCase** untuk variabel.
-- **Error Handling**: Gunakan `try-catch` untuk menangani exception.
-- **Async/Await**: Gunakan `async/await` untuk operasi I/O (jangan blocking UI thread).
-- **WPF**: Gunakan **MVVM pattern** untuk memisahkan logic dan UI.
-
-### **1.4. SvelteKit (Web UI)**
-- **Format Kode**: Gunakan **Prettier** untuk memformat kode.
-- **Naming**: Gunakan **camelCase** untuk variabel/fungsi, **PascalCase** untuk komponen.
-- **Styling**: Gunakan **Tailwind CSS** untuk styling (hindari inline styles).
-- **State Management**: Gunakan **Svelte stores** untuk state global.
-- **API Calls**: Gunakan `fetch` atau library seperti `axios`.
+### **1.3. Web UI**
+- **Stack**: Gunakan HTML, CSS, dan JavaScript statis; web tidak memiliki proses build.
+- **Naming**: Gunakan **camelCase** untuk variabel/fungsi.
+- **Styling**: Gunakan stylesheet yang ada; hindari inline styles kecuali diperlukan.
+- **API Calls**: Gunakan `fetch`.
 
 ---
 
@@ -77,9 +63,11 @@ Aturan pengembangan, coding style, dan best practice untuk project **NoDrive**. 
 - **Web UI**: Optimasi gambar, gunakan lazy loading.
 
 ### **3.2. Security**
-- **Password**: Selalu hash password (bcrypt/argon2).
-- **Token**: Gunakan JWT dengan expire time (24 jam).
-- **HTTPS**: Wajib di server.
+- **Password**: Pertahankan kompatibilitas password storage yang ada; setiap perubahan harus
+  memiliki migrasi dan test.
+- **Token**: Gunakan token bearer HMAC 24 jam yang diterapkan server; jangan menggantinya tanpa
+  migrasi kompatibel.
+- **HTTPS**: Wajib untuk deployment remote; HTTP hanya untuk loopback lokal.
 - **Input Validation**: Sanitasi semua input (terutama di web UI).
 
 ### **3.3. Testing**
@@ -112,9 +100,9 @@ Sebelum merge PR, pastikan:
 - Monitor log dan performa server.
 
 ### **5.2. Desktop App**
-- Buat installer (Inno Setup untuk Windows).
-- Uji di berbagai versi Windows (7, 10, 11).
-- Pastikan auto-update bekerja (opsional).
+- Build artefak Windows melalui `scripts/build-client.ps1` (portable executable, NSIS, dan MSI).
+- Uji pada Windows 10 dan 11.
+- Pastikan code signing tersedia untuk rilis distribusi.
 
 ### **5.3. Web UI**
 - Deploy di **Vercel/Netlify** atau sebagai static file di server.

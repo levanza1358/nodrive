@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -26,6 +27,7 @@ import (
 )
 
 const tokenLifetime = 24 * time.Hour
+const passwordIterations = 100000
 
 // 0 means no upload size limit. MAX_UPLOAD_BYTES can set a positive cap.
 const defaultMaxUpload int64 = 0
@@ -147,7 +149,15 @@ func main() {
 			s.uploadMu.Unlock()
 		}
 	}()
-	log.Fatal(http.ListenAndServe(addr, s.routes()))
+	httpServer := &http.Server{
+		Addr:              addr,
+		Handler:           s.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      2 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
+	log.Fatal(httpServer.ListenAndServe())
 }
 
 func newServer(root string) (*server, error) {
@@ -236,7 +246,14 @@ func newServerWithState(root, state string) (*server, error) {
 	} else if !errors.Is(e, os.ErrNotExist) {
 		return nil, e
 	} else if p := os.Getenv("NODRIVE_PASSWORD"); p != "" {
-		s.password = passwordDigest(p)
+		hash, e := passwordHash(p)
+		if e != nil {
+			return nil, e
+		}
+		s.password = []byte(hash)
+		if e := os.WriteFile(filepath.Join(s.stateDir, "password"), s.password, 0600); e != nil {
+			return nil, e
+		}
 	} else {
 		return nil, errors.New("password setup required; set NODRIVE_PASSWORD")
 	}
@@ -269,6 +286,55 @@ func (s *server) importFiles() error {
 func passwordDigest(p string) []byte {
 	h := sha256.Sum256([]byte(p))
 	return []byte(hex.EncodeToString(h[:]))
+}
+
+func derivePassword(password string, salt []byte, iterations int) []byte {
+	mac := hmac.New(sha256.New, []byte(password))
+	mac.Write(salt)
+	var counter [4]byte
+	binary.BigEndian.PutUint32(counter[:], 1)
+	mac.Write(counter[:])
+	result := mac.Sum(nil)
+	block := append([]byte(nil), result...)
+	for i := 1; i < iterations; i++ {
+		mac = hmac.New(sha256.New, []byte(password))
+		mac.Write(block)
+		block = mac.Sum(nil)
+		for j := range result {
+			result[j] ^= block[j]
+		}
+	}
+	return result
+}
+
+func passwordHash(password string) (string, error) {
+	salt := make([]byte, 16)
+	if _, err := rand.Read(salt); err != nil {
+		return "", err
+	}
+	return "pbkdf2-sha256$" + strconv.Itoa(passwordIterations) + "$" +
+		base64.RawStdEncoding.EncodeToString(salt) + "$" +
+		base64.RawStdEncoding.EncodeToString(derivePassword(password, salt, passwordIterations)), nil
+}
+
+func verifyPassword(stored []byte, password string) bool {
+	parts := strings.Split(string(stored), "$")
+	if len(parts) == 4 && parts[0] == "pbkdf2-sha256" {
+		iterations, err := strconv.Atoi(parts[1])
+		if err != nil || iterations < 1 {
+			return false
+		}
+		salt, err := base64.RawStdEncoding.DecodeString(parts[2])
+		if err != nil {
+			return false
+		}
+		expected, err := base64.RawStdEncoding.DecodeString(parts[3])
+		if err != nil {
+			return false
+		}
+		return subtle.ConstantTimeCompare(derivePassword(password, salt, iterations), expected) == 1
+	}
+	return subtle.ConstantTimeCompare(passwordDigest(password), stored) == 1
 }
 func getenv(k, f string) string {
 	if v := os.Getenv(k); v != "" {
@@ -458,20 +524,34 @@ func (s *server) validToken(t string) bool {
 	if e != nil || time.Now().Unix() > exp {
 		return false
 	}
-	mac := hmac.New(sha256.New, []byte(s.meta.Secret))
+	s.mu.Lock()
+	secret := s.meta.Secret
+	s.mu.Unlock()
+	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(p[0] + "." + p[1]))
 	sig, e := base64.RawURLEncoding.DecodeString(p[2])
 	return e == nil && hmac.Equal(sig, mac.Sum(nil))
 }
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	if isLoopback(host) {
+		if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); net.ParseIP(forwarded) != nil {
+			return forwarded
+		}
+	}
+	return host
+}
+
 func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "POST" {
 		errorJSON(w, 405, "method_not_allowed", "POST required")
 		return
 	}
-	ip, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		ip = r.RemoteAddr
-	}
+	ip := clientIP(r)
 	s.loginMu.Lock()
 	limit := s.loginLimit
 	s.loginMu.Unlock()
@@ -494,7 +574,7 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.passwordMu.RLock()
-	valid := subtle.ConstantTimeCompare(passwordDigest(in.Password), s.password) == 1
+	valid := verifyPassword(s.password, in.Password)
 	s.passwordMu.RUnlock()
 	if !valid {
 		if limited {
@@ -517,7 +597,10 @@ func (s *server) login(w http.ResponseWriter, r *http.Request) {
 	exp := time.Now().Add(tokenLifetime).Unix()
 	head := base64.RawURLEncoding.EncodeToString([]byte("nodrive"))
 	body := strconv.FormatInt(exp, 10)
-	mac := hmac.New(sha256.New, []byte(s.meta.Secret))
+	s.mu.Lock()
+	secret := s.meta.Secret
+	s.mu.Unlock()
+	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(head + "." + body))
 	writeJSON(w, 200, map[string]any{"token": head + "." + body + "." + base64.RawURLEncoding.EncodeToString(mac.Sum(nil)), "expires_in": int(tokenLifetime.Seconds())})
 }
@@ -540,15 +623,37 @@ func (s *server) changePassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.passwordMu.Lock()
 	defer s.passwordMu.Unlock()
-	if subtle.ConstantTimeCompare(passwordDigest(in.Current), s.password) != 1 {
+	if !verifyPassword(s.password, in.Current) {
 		errorJSON(w, 401, "invalid_password", "current password is incorrect")
 		return
 	}
-	digest := passwordDigest(in.New)
-	if err := os.WriteFile(filepath.Join(s.stateDir, "password"), digest, 0600); err != nil {
+	hash, err := passwordHash(in.New)
+	if err != nil {
+		errorJSON(w, 500, "password_error", "cannot update password")
+		return
+	}
+	digest := []byte(hash)
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		errorJSON(w, 500, "random_failed", "cannot revoke existing sessions")
+		return
+	}
+	passwordPath := filepath.Join(s.stateDir, "password")
+	if err := os.WriteFile(passwordPath, digest, 0600); err != nil {
 		errorJSON(w, 500, "storage_error", "cannot save password")
 		return
 	}
+	s.mu.Lock()
+	oldSecret := s.meta.Secret
+	s.meta.Secret = base64.RawURLEncoding.EncodeToString(secret)
+	if err := s.saveMetaUnlocked(); err != nil {
+		s.meta.Secret = oldSecret
+		s.mu.Unlock()
+		_ = os.WriteFile(passwordPath, s.password, 0600)
+		errorJSON(w, 500, "storage_error", "cannot revoke existing sessions")
+		return
+	}
+	s.mu.Unlock()
 	s.password = digest
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -1167,7 +1272,11 @@ func (s *server) v1File(w http.ResponseWriter, r *http.Request) {
 		n, e := io.Copy(tmp, s.uploadReader(r.Body))
 		tmp.Close()
 		defer os.Remove(tmp.Name())
-		if e != nil || s.exceedsUpload(n) {
+		if e != nil {
+			errorJSON(w, 500, "storage_error", "cannot store upload")
+			return
+		}
+		if s.exceedsUpload(n) {
 			errorJSON(w, 413, "upload_too_large", "upload exceeds limit")
 			return
 		}
@@ -2758,8 +2867,20 @@ func (s *server) activity(w http.ResponseWriter, r *http.Request) {
 }
 
 func sharePassword(password, salt string) string {
-	h := sha256.Sum256([]byte(salt + "\x00" + password))
-	return hex.EncodeToString(h[:])
+	decoded, err := base64.RawURLEncoding.DecodeString(salt)
+	if err != nil {
+		return ""
+	}
+	return "pbkdf2-sha256$" + base64.RawStdEncoding.EncodeToString(derivePassword(password, decoded, passwordIterations))
+}
+
+func validSharePassword(password string, sh share) bool {
+	actual := sharePassword(password, sh.PasswordSalt)
+	if strings.HasPrefix(sh.PasswordHash, "pbkdf2-sha256$") {
+		return subtle.ConstantTimeCompare([]byte(actual), []byte(sh.PasswordHash)) == 1
+	}
+	h := sha256.Sum256([]byte(sh.PasswordSalt + "\x00" + password))
+	return subtle.ConstantTimeCompare([]byte(hex.EncodeToString(h[:])), []byte(sh.PasswordHash)) == 1
 }
 
 func (s *server) shares(w http.ResponseWriter, r *http.Request) {
@@ -2856,10 +2977,7 @@ func (s *server) publicShare(w http.ResponseWriter, r *http.Request) {
 	sh, ok := s.meta.Shares[token]
 	st := s.meta.Files[sh.Path]
 	password := r.Header.Get("X-Share-Password")
-	if password == "" {
-		password = r.URL.Query().Get("password")
-	}
-	validPassword := sh.PasswordHash == "" || subtle.ConstantTimeCompare([]byte(sharePassword(password, sh.PasswordSalt)), []byte(sh.PasswordHash)) == 1
+	validPassword := sh.PasswordHash == "" || validSharePassword(password, sh)
 	if rs := s.shareFails[token]; sh.PasswordHash != "" && time.Now().Before(rs.Until) {
 		s.mu.Unlock()
 		errorJSON(w, 429, "rate_limited", "too many wrong passwords; try later")

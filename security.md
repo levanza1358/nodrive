@@ -3,7 +3,9 @@
 ## Implemented controls
 
 - Single-user password authentication with 24-hour HMAC-signed bearer tokens.
-- Password comparison uses SHA-256 digests and constant-time comparison.
+- Account passwords use PBKDF2-HMAC-SHA-256 with a random 16-byte salt and 100,000 iterations;
+  legacy SHA-256 digests remain accepted so existing instances can upgrade without resetting their
+  password. Changing a password writes the PBKDF2 format.
 - Authenticated password changes verify the current password and persist the replacement with restrictive permissions.
 - Five failed logins from one **remote** address cause a one-minute block. Loopback clients (`127.0.0.1`, `::1`, `localhost`) are exempt so local web and desktop testing is never locked out. The threshold is configurable at startup with `LOGIN_RATE_LIMIT` and at runtime from **Settings → Login protection** (`POST /api/security`, persisted in `state.json`); `0` disables the block entirely. Disabling is reasonable for a private self-hosted instance but not for an internet-exposed server.
 - Path normalization and root confinement protect file and version operations.

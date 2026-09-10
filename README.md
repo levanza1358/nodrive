@@ -27,7 +27,8 @@ Masukkan URL `http://localhost:1325`, folder sync, dan password yang sama.
 ## Konfigurasi dan keamanan
 
 Konfigurasi server yang didukung: `LISTEN_ADDR` (default `localhost:1325`),
-`DATA_DIR`, `STATE_DIR`, `WEB_DIR`, `NODRIVE_PASSWORD`, dan `MAX_UPLOAD_BYTES`.
+`DATA_DIR`, `STATE_DIR`, `WEB_DIR`, `NODRIVE_PASSWORD`, `MAX_UPLOAD_BYTES`, dan
+`LOGIN_RATE_LIMIT`.
 Secara default tidak ada batas ukuran upload; setel `MAX_UPLOAD_BYTES` ke nilai
 positif bila ingin membatasi, dan `0` berarti tanpa batas.
 `STATE_DIR` wajib terpisah dari `DATA_DIR` dan menyimpan state, tombstone, share,
@@ -64,5 +65,4 @@ di [`setup.md`](setup.md).
 - `server/`: API dan storage Go tanpa dependency eksternal.
 - `web/`: web UI statis tanpa proses build.
 - `desktop-tauri/`: desktop Windows utama, Tauri 2 + Rust + TypeScript.
-- `desktop/`: client WPF lama.
 - `testing.md`: skenario pengujian end-to-end.

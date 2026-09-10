@@ -28,6 +28,10 @@ func testServer(t *testing.T) (*server, string, string) {
 	return s, data, state
 }
 
+type failingReader struct{}
+
+func (failingReader) Read([]byte) (int, error) { return 0, errors.New("read failed") }
+
 func request(s *server, method, target string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
 	r := httptest.NewRequest(method, target, body)
 	for k, v := range headers {
@@ -46,6 +50,19 @@ func TestCleanPath(t *testing.T) {
 	}
 	if got, _ := cleanPath("/docs/a"); got != "docs/a" {
 		t.Fatal(got)
+	}
+}
+
+func TestPasswordHashAndLegacyVerification(t *testing.T) {
+	hash, err := passwordHash("test-password")
+	if err != nil || !strings.HasPrefix(hash, "pbkdf2-sha256$") || !verifyPassword([]byte(hash), "test-password") {
+		t.Fatal("new password hash did not verify", err)
+	}
+	if verifyPassword([]byte(hash), "wrong-password") {
+		t.Fatal("new password hash accepted wrong password")
+	}
+	if !verifyPassword(passwordDigest("test-password"), "test-password") {
+		t.Fatal("legacy password digest did not verify")
 	}
 }
 
@@ -331,6 +348,17 @@ func TestPutRequiresPrecondition(t *testing.T) {
 	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), nil)
 	if w.Code != http.StatusPreconditionRequired {
 		t.Fatalf("got %d, want 428: %s", w.Code, w.Body.String())
+	}
+}
+
+func TestPutReadFailureIsStorageError(t *testing.T) {
+	s, _, _ := testServer(t)
+	r := httptest.NewRequest(http.MethodPut, "/api/v1/files/a.txt", failingReader{})
+	r.Header.Set("If-None-Match", "*")
+	w := httptest.NewRecorder()
+	s.v1File(w, r)
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), `"storage_error"`) {
+		t.Fatalf("got %d: %s", w.Code, w.Body.String())
 	}
 }
 

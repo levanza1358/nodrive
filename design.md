@@ -5,7 +5,6 @@
 - `server/`: CGO-free Go standard-library HTTP server.
 - `web/`: static HTML, CSS, and JavaScript served by the Go process.
 - `desktop-tauri/`: primary Windows client using Tauri 2, Rust, and vanilla TypeScript.
-- `desktop/`: legacy WPF client.
 
 ## Storage model
 

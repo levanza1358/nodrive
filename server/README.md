@@ -17,7 +17,8 @@ NODRIVE_PASSWORD=change-me go run .
   physical files under `DATA_DIR` are imported automatically.
 * `NODRIVE_PASSWORD` bootstraps the password when `STATE_DIR/password` does not
   exist. Password changes from the dashboard are persisted in that file and
-  take precedence on later starts.
+  take precedence on later starts. New passwords use PBKDF2-HMAC-SHA-256 with a
+  random salt; legacy SHA-256 password files remain valid until changed.
 * `MAX_UPLOAD_BYTES` defaults to `0`, meaning uploads have no size limit. Set a
   positive byte count to impose a cap; larger uploads are then rejected with
   `413` and are never stored as truncated files.

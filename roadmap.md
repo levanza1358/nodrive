@@ -33,7 +33,8 @@
 - [x] Chunked resumable uploads and Range-based resumed downloads.
 - [x] Shared desktop bandwidth limiting.
 - [x] Configurable Authenticode signing script.
-- [ ] Retention policy and cleanup for recycle/version storage.
+- [x] Recycle entries older than 30 days are purged at server startup; version history has no
+      retention policy yet.
 - [ ] macOS and Linux desktop packaging.
 
 NoDrive currently remains a single-user personal cloud. Multi-user accounts, collaborative editing, and mobile clients are outside the implemented scope.

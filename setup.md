@@ -15,8 +15,10 @@ deployment are not required.
 | `NODRIVE_PASSWORD` | interactive/file fallback | required for unattended deployment | Login secret |
 | `MAX_UPLOAD_BYTES` | `0` (unlimited) | positive byte count to cap uploads | Rejects larger uploads with `413`; keep the reverse proxy limit in sync |
 
-`NODRIVE_PASSWORD` must be a unique, long, random secret. Do not put the real
-value in source control, a unit file, an image, or shell history. For systemd,
+`NODRIVE_PASSWORD` must be a unique, long, random secret. New password state uses
+PBKDF2-HMAC-SHA-256 with a random salt; legacy SHA-256 password state remains valid
+until the password is changed. Do not put the real value in source control, a unit
+file, an image, or shell history. For systemd,
 create `/etc/nodrive/nodrive.env` as root:
 
 ```bash

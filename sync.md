@@ -70,7 +70,7 @@ Changing filters can leave previously synchronized files on either side; NoDrive
 - Positive interval: run a cycle at that many minutes while sync is resumed.
 - Pausing stops automatic cycles until resumed.
 - Bandwidth `0`: unlimited.
-- Positive bandwidth: KiB/s limit applied independently to each blocking upload or download.
+- Positive bandwidth: aggregate KiB/s limit shared by all uploads and downloads in a sync cycle.
 
 One limiter is shared across transfers in a sync cycle, so aggregate transfer traffic observes the configured rate.
 
