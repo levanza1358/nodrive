@@ -49,6 +49,9 @@ pub struct Activity {
     pub transferred: u64,
     #[serde(default)]
     pub total: Option<u64>,
+    // saved_as is the relative path of the preserved conflict copy. Empty for other entries.
+    #[serde(default)]
+    pub saved_as: String,
 }
 
 #[derive(Clone, Serialize)]
@@ -60,10 +63,16 @@ pub struct Snapshot {
     pub activity: Vec<Activity>,
     pub failed: Vec<Activity>,
     pub conflicts: Vec<Activity>,
+    // checkpoint is the last change the server confirmed this device had caught up to. It is
+    // shown instead of a vague "last sync" so a user can see how far this device actually got.
+    #[serde(default)]
+    pub checkpoint: Option<Checkpoint>,
 }
 
 #[derive(Clone, Deserialize)]
 struct ChangeEntry {
+    #[serde(default)]
+    change_id: String,
     path: String,
     #[serde(default)]
     from: String,
@@ -78,6 +87,10 @@ struct ChangeEntry {
 struct ChangesResponse {
     changes: Vec<ChangeEntry>,
     change_id: String,
+    // truncated marks a request whose cursor predates the server's retained change log. Applying
+    // the partial list would skip changes forever, so the caller rebuilds from a full manifest.
+    #[serde(default)]
+    truncated: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -90,6 +103,17 @@ struct SyncState {
     cursor: String,
     #[serde(default)]
     last_full_sync_secs: u64,
+    // checkpoint records the last cycle that finished cleanly, so the UI can say how far this
+    // device has actually caught up instead of only "last sync at ...".
+    #[serde(default)]
+    checkpoint: Option<Checkpoint>,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Checkpoint {
+    pub at: String,
+    pub change_id: String,
+    pub full: bool,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Baseline {
@@ -140,6 +164,8 @@ struct Login {
 struct ServerConfig {
     #[serde(default = "auth_default")]
     auth_enabled: bool,
+    #[serde(default)]
+    version: String,
 }
 
 fn auth_default() -> bool {
@@ -258,6 +284,12 @@ pub struct Runtime {
     pub snapshot: Snapshot,
     pub password: String,
     pub generation: u64,
+    // fs_dirty is set by the folder watcher and consumed by the worker, which turns it into an
+    // immediate sync cycle instead of waiting for the interval.
+    pub fs_dirty: bool,
+    // busy is true while a reconcile cycle runs, so the watcher can defer its wake-up instead of
+    // queueing a redundant cycle for its own downloads.
+    pub busy: bool,
 }
 
 pub type Shared = Arc<Mutex<Runtime>>;
@@ -275,7 +307,7 @@ fn default_folder() -> String {
 fn yes() -> bool {
     true
 }
-fn app_dir() -> PathBuf {
+pub fn app_dir() -> PathBuf {
     dirs::data_local_dir().unwrap_or_default().join("NoDrive")
 }
 fn settings_path() -> PathBuf {
@@ -361,11 +393,8 @@ pub fn reset_to_factory() -> Result<(), String> {
             }
         }
     }
-    if let Ok(entry) = keyring::Entry::new("NoDrive", "sync-password") {
-        match entry.delete_credential() {
-            Ok(_) | Err(keyring::Error::NoEntry) => {}
-            Err(e) => return Err(e.to_string()),
-        }
+    if let Err(e) = crate::secret::delete() {
+        return Err(e);
     }
     Ok(())
 }
@@ -375,23 +404,28 @@ pub fn load() -> Runtime {
         .ok()
         .and_then(|x| serde_json::from_slice(&x).ok())
         .unwrap_or_else(defaults);
-    let password = keyring::Entry::new("NoDrive", "sync-password")
-        .ok()
-        .and_then(|x| x.get_password().ok())
-        .unwrap_or_default();
+    let password = crate::secret::load();
     let running = !password.is_empty();
+    let mut history = load_history(&settings);
+    let checkpoint = load_state(&settings).ok().and_then(|state| state.checkpoint);
+    if let Some(last) = history.activity.first() {
+        history.last_sync = Some(last.time.clone());
+    }
     Runtime {
         snapshot: Snapshot {
             status: if running { "Syncing" } else { "Paused" }.into(),
             running,
-            last_sync: None,
+            last_sync: history.last_sync,
             settings,
-            activity: vec![],
-            failed: vec![],
-            conflicts: vec![],
+            activity: history.activity,
+            failed: history.failed,
+            conflicts: history.conflicts,
+            checkpoint,
         },
         password,
         generation: 0,
+        fs_dirty: false,
+        busy: false,
     }
 }
 
@@ -403,10 +437,7 @@ pub fn save_settings(settings: &Settings, password: &str) -> Result<(), String> 
     )
     .map_err(|e| e.to_string())?;
     if !password.is_empty() {
-        keyring::Entry::new("NoDrive", "sync-password")
-            .map_err(|e| e.to_string())?
-            .set_password(password)
-            .map_err(|e| e.to_string())?;
+        crate::secret::save(password)?;
     }
     Ok(())
 }
@@ -428,6 +459,7 @@ fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) ->
         progress: None,
         transferred: 0,
         total: None,
+        saved_as: String::new(),
     }
 }
 
@@ -445,6 +477,75 @@ fn upsert(list: &mut Vec<Activity>, item: Activity, cap: usize) {
 pub fn clear_history(snapshot: &mut Snapshot) {
     snapshot.activity.retain(|x| x.active);
     snapshot.failed.clear();
+    save_history(snapshot);
+}
+
+// History is the part of the snapshot that outlives a restart: the activity feed, the failed and
+// conflict rows, and the last successful sync time. Like a desktop drive client, reopening the app
+// must still show what happened while it was closed.
+#[derive(Default, Serialize, Deserialize)]
+struct History {
+    #[serde(default)]
+    last_sync: Option<String>,
+    #[serde(default)]
+    activity: Vec<Activity>,
+    #[serde(default)]
+    failed: Vec<Activity>,
+    #[serde(default)]
+    conflicts: Vec<Activity>,
+}
+
+fn load_history(settings: &Settings) -> History {
+    read_history(&profile(settings))
+}
+
+// refresh_history swaps in the feed that belongs to the current server+folder binding. Saving new
+// settings points at a different profile, and showing the previous binding's transfers there would
+// be misleading.
+pub fn refresh_history(snapshot: &mut Snapshot) {
+    let history = load_history(&snapshot.settings);
+    snapshot.last_sync = history.last_sync;
+    snapshot.activity = history.activity;
+    snapshot.failed = history.failed;
+    snapshot.conflicts = history.conflicts;
+    snapshot.checkpoint = load_state(&snapshot.settings)
+        .ok()
+        .and_then(|state| state.checkpoint);
+}
+
+fn read_history(dir: &Path) -> History {
+    fs::read(dir.join("history.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+// save_history writes the feed atomically and best-effort: history is a convenience, so a read-only
+// profile directory must never fail a sync cycle.
+fn save_history(snapshot: &Snapshot) {
+    let history = History {
+        last_sync: snapshot.last_sync.clone(),
+        activity: snapshot.activity.clone(),
+        failed: snapshot.failed.clone(),
+        conflicts: snapshot.conflicts.clone(),
+    };
+    write_history(&profile(&snapshot.settings), &history);
+}
+
+fn write_history(dir: &Path, history: &History) {
+    if fs::create_dir_all(dir).is_err() {
+        return;
+    }
+    let Ok(bytes) = serde_json::to_vec(history) else {
+        return;
+    };
+    let temp = dir.join(format!(
+        "history.tmp-{}",
+        Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    if fs::write(&temp, bytes).is_ok() {
+        let _ = fs::rename(temp, dir.join("history.json"));
+    }
 }
 
 fn deleted_on_server(changes: &[ChangeEntry], key: &str) -> bool {
@@ -468,6 +569,50 @@ fn baseline_path<'a>(b: &'a Baseline, key: &'a str) -> &'a str {
     } else {
         &b.path
     }
+}
+
+// A tracked local file whose bytes no longer match the baseline was edited after the last sync.
+// Downloading over it or deleting it would silently destroy that edit, so the caller must first
+// preserve a conflict copy. Files absent locally need no protection.
+fn local_conflicts_with_remote(
+    root: &Path,
+    rel: &str,
+    baseline: Option<&Baseline>,
+    remote_hash: Option<&str>,
+) -> Result<bool, String> {
+    let path = safe(root, rel)?;
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let current = hash(&path)?;
+    // Already holding the incoming bytes is not a conflict; writing them changes nothing.
+    if remote_hash
+        .map(|h| h.eq_ignore_ascii_case(&current))
+        .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    match baseline {
+        // The local copy still matches what was last synchronized, so it is safe to replace.
+        Some(b) if !b.hash.is_empty() => Ok(!current.eq_ignore_ascii_case(&b.hash)),
+        // No baseline, or a tombstone baseline with no content: this local file was never
+        // synchronized, so it is an independent copy and must be preserved.
+        _ => Ok(true),
+    }
+}
+
+// True when the local copy already holds exactly the bytes the server reports. Used to adopt a
+// remote version without transferring the same content again.
+fn local_matches_hash(root: &Path, rel: &str, remote_hash: &str) -> bool {
+    if remote_hash.is_empty() {
+        return false;
+    }
+    safe(root, rel)
+        .ok()
+        .filter(|p| p.is_file())
+        .and_then(|p| hash(&p).ok())
+        .map(|h| h.eq_ignore_ascii_case(remote_hash))
+        .unwrap_or(false)
 }
 
 fn percent_of(done: u64, total: Option<u64>) -> Option<u8> {
@@ -494,6 +639,7 @@ pub fn push(
             upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
         }
         let _ = append_log(&item);
+        save_history(&rt.snapshot);
         let _ = app.emit("state-changed", rt.snapshot.clone());
     }
 }
@@ -675,11 +821,19 @@ fn hash(path: &Path) -> Result<String, String> {
 fn profile(settings: &Settings) -> PathBuf {
     let root = fs::canonicalize(&settings.sync_folder)
         .unwrap_or_else(|_| PathBuf::from(&settings.sync_folder));
+    let folder = root.display().to_string();
+    // Windows paths are compared case-insensitively; Linux and macOS filesystems may hold two
+    // folders that differ only by case, so their profiles must stay distinct.
+    let folder = if cfg!(windows) {
+        folder.to_uppercase()
+    } else {
+        folder
+    };
     let mut h = Sha256::new();
     h.update(format!(
         "{}/\n{}",
         settings.server_url.trim_end_matches('/').to_lowercase(),
-        root.display().to_string().to_uppercase()
+        folder
     ));
     app_dir()
         .join("profiles")
@@ -769,7 +923,7 @@ fn wildcard(pattern: &[u8], value: &[u8]) -> bool {
     p == pattern.len()
 }
 
-fn is_included(settings: &Settings, path: &str) -> bool {
+pub(crate) fn is_included(settings: &Settings, path: &str) -> bool {
     let path = normalized_rule(path);
     let included = settings.include_roots.is_empty()
         || settings.include_roots.iter().any(|root| {
@@ -858,6 +1012,22 @@ pub fn validate(settings: &Settings) -> Result<(), String> {
     Ok(())
 }
 
+// server_version is best-effort: the footer shows the server release when reachable and simply
+// omits it otherwise, so an unreachable server never blocks startup.
+pub fn server_version(server_url: &str) -> Option<String> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .ok()?;
+    let config = client
+        .get(endpoint(server_url, "api/config"))
+        .send()
+        .ok()?
+        .json::<ServerConfig>()
+        .ok()?;
+    Some(config.version).filter(|v| !v.is_empty())
+}
+
 pub fn test_url(server_url: &str, password: &str) -> Result<(), String> {
     let settings = Settings {
         server_url: server_url.trim_end_matches('/').to_string(),
@@ -928,7 +1098,21 @@ pub fn reconcile(shared: &Shared, app: &AppHandle) -> Result<(), String> {
     if do_full {
         full_reconcile(&client, &auth, &settings, &root, shared, app)
     } else {
-        incremental_reconcile(&client, &auth, &settings, &root, state, shared, app)
+        // A truncated change feed means this cursor predates the server's retained history. Treat
+        // it exactly like a first sync instead of skipping changes forever.
+        if incremental_reconcile(&client, &auth, &settings, &root, state, shared, app)? {
+            push(
+                shared,
+                app,
+                "Warning",
+                "Sync",
+                "",
+                "Server history moved past this device; rebuilding from a full listing",
+            );
+            full_reconcile(&client, &auth, &settings, &root, shared, app)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -1156,13 +1340,24 @@ fn full_reconcile(
         client, auth, settings, root, &local_dirs, &remote_dirs, &mut state, shared, app,
     )?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    state.cursor = manifest.change_id;
+    state.cursor = manifest.change_id.clone();
     state.last_full_sync_secs = now;
+    state.checkpoint = Some(Checkpoint {
+        at: Local::now().to_rfc3339(),
+        change_id: manifest.change_id.clone(),
+        full: true,
+    });
     save_state(settings, &state)?;
     if let Ok(mut rt) = shared.lock() {
         rt.snapshot.activity.retain(|x| !x.active);
         rt.snapshot.last_sync = Some(Local::now().to_rfc3339());
         rt.snapshot.status = "Up to date".into();
+        rt.snapshot.checkpoint = Some(Checkpoint {
+            at: Local::now().to_rfc3339(),
+            change_id: manifest.change_id.clone(),
+            full: true,
+        });
+        save_history(&rt.snapshot);
         let _ = app.emit("state-changed", rt.snapshot.clone());
     }
     Ok(())
@@ -1176,7 +1371,7 @@ fn incremental_reconcile(
     mut state: SyncState,
     shared: &Shared,
     app: &AppHandle,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let limiter = BandwidthLimiter::new(settings.bandwidth_limit_kib);
     let changes_resp: ChangesResponse = client
         .get(endpoint(&settings.server_url, &format!("api/v1/changes?after={}", state.cursor)))
@@ -1187,8 +1382,19 @@ fn incremental_reconcile(
         .map_err(http_error)?
         .json()
         .map_err(|e| e.to_string())?;
+    // Nothing in this response can be trusted: the cursor predates retained history, so the list
+    // starts mid-stream. Ask the caller for a full reconcile without touching the local files.
+    if changes_resp.truncated {
+        return Ok(true);
+    }
     for ch in &changes_resp.changes {
         if !is_included(settings, &ch.path) {
+            // Filtered paths are never applied, but the cursor must move past them or every
+            // cycle would refetch and skip the same changes.
+            if !ch.change_id.is_empty() {
+                state.cursor = ch.change_id.clone();
+                save_state(settings, &state)?;
+            }
             continue;
         }
         match ch.action.as_str() {
@@ -1199,6 +1405,7 @@ fn incremental_reconcile(
                     state.directories.insert(ch.path.to_lowercase(), ch.version.clone());
                     push(shared, app, "Info", "Download", &ch.path, "Folder created locally");
                 } else {
+                    let key = ch.path.to_lowercase();
                     let remote = Remote {
                         version: ch.version.clone(),
                         hash: ch.hash.clone(),
@@ -1206,7 +1413,37 @@ fn incremental_reconcile(
                         deleted: false,
                         is_directory: false,
                     };
-                    download(client, auth, settings, root, &ch.path, &remote, &mut state, &ch.path.to_lowercase(), shared, app, &limiter)?;
+                    let local_path = state
+                        .baseline
+                        .get(&key)
+                        .map(|b| baseline_path(b, &key).to_string())
+                        .unwrap_or_else(|| ch.path.clone());
+                    // The server echoes an upload change back for bytes this client just sent.
+                    // Adopting the new version without a transfer prevents re-downloading
+                    // identical content on every following cycle.
+                    if local_matches_hash(root, &local_path, &remote.hash) {
+                        state.baseline.insert(
+                            key.clone(),
+                            Baseline {
+                                hash: remote.hash.clone(),
+                                version: ch.version.clone(),
+                                path: ch.path.clone(),
+                            },
+                        );
+                    } else {
+                        if local_conflicts_with_remote(
+                            root,
+                            &local_path,
+                            state.baseline.get(&key),
+                            Some(&remote.hash),
+                        )? {
+                            conflict(root, &local_path, shared, app)?;
+                        }
+                        download(
+                            client, auth, settings, root, &ch.path, &remote, &mut state, &key,
+                            shared, app, &limiter,
+                        )?;
+                    }
                 }
             }
             "delete" => {
@@ -1217,17 +1454,23 @@ fn incremental_reconcile(
                     }
                     state.directories.remove(&ch.path.to_lowercase());
                 } else {
-                    let local_path = safe(root, &ch.path)?;
-                    let existed = local_path.exists();
-                    if existed {
+                    let key = ch.path.to_lowercase();
+                    let baseline = state.baseline.get(&key);
+                    let rel = baseline
+                        .map(|b| baseline_path(b, &key).to_string())
+                        .unwrap_or_else(|| ch.path.clone());
+                    let local_path = safe(root, &rel)?;
+                    // Only delete when the local bytes are still the synchronized ones; anything
+                    // else means an edit that must survive the remote delete.
+                    if local_conflicts_with_remote(root, &rel, baseline, None)? {
+                        conflict(root, &rel, shared, app)?;
+                    } else if local_path.exists() {
                         fs::remove_file(&local_path).map_err(|e| e.to_string())?;
+                        push(shared, app, "Info", "Delete", &ch.path, "Deleted locally");
                     }
                     // Drop the baseline entry even when the file was already absent, otherwise
                     // the next cycle reads it as a local deletion and issues a doomed DELETE.
-                    state.baseline.remove(&ch.path.to_lowercase());
-                    if existed {
-                        push(shared, app, "Info", "Delete", &ch.path, "Deleted locally");
-                    }
+                    state.baseline.remove(&key);
                 }
             }
             "rename" => {
@@ -1250,6 +1493,11 @@ fn incremental_reconcile(
                 }
             }
             _ => {}
+        }
+        // Advance the cursor with the change whose effects were just persisted, so a crash can
+        // only replay the change in flight instead of every change of this batch.
+        if !ch.change_id.is_empty() {
+            state.cursor = ch.change_id.clone();
         }
         save_state(settings, &state)?;
     }
@@ -1354,15 +1602,26 @@ fn incremental_reconcile(
         state.baseline.remove(&key);
         save_state(settings, &state)?;
     }
-    state.cursor = changes_resp.change_id;
+    state.cursor = changes_resp.change_id.clone();
+    state.checkpoint = Some(Checkpoint {
+        at: Local::now().to_rfc3339(),
+        change_id: changes_resp.change_id.clone(),
+        full: false,
+    });
     save_state(settings, &state)?;
     if let Ok(mut rt) = shared.lock() {
         rt.snapshot.activity.retain(|x| !x.active);
         rt.snapshot.last_sync = Some(Local::now().to_rfc3339());
         rt.snapshot.status = "Up to date".into();
+        rt.snapshot.checkpoint = Some(Checkpoint {
+            at: Local::now().to_rfc3339(),
+            change_id: changes_resp.change_id.clone(),
+            full: false,
+        });
+        save_history(&rt.snapshot);
         let _ = app.emit("state-changed", rt.snapshot.clone());
     }
-    Ok(())
+    Ok(false)
 }
 
 fn sync_directories(
@@ -1725,6 +1984,11 @@ fn download(
         offset = 0;
     }
     if offset > 0 && offset == r.size.max(0) as u64 {
+        if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&r.hash))? {
+            conflict(root, p, shared, app)?;
+        } else if target.exists() {
+            fs::remove_file(&target).map_err(|e| e.to_string())?;
+        }
         fs::rename(&part, &target).map_err(|e| e.to_string())?;
         st.baseline.insert(
             k.into(),
@@ -1747,6 +2011,14 @@ fn download(
     let mut response = request.send().map_err(|e| e.to_string())?;
     if offset > 0 && response.status().as_u16() == 200 {
         offset = 0;
+    }
+    // The manifest this cycle works from can be stale by the time a large cycle reaches one file.
+    // A stale precondition must not abort the whole cycle: skip this path and let the next cycle
+    // pick up the newer version, exactly like a stale delete does.
+    let code = response.status().as_u16();
+    if code == 412 || code == 404 {
+        push(shared, app, "Warning", "Download", p, "Skipped stale download");
+        return Ok(());
     }
     response = response.error_for_status().map_err(|e| e.to_string())?;
     if response.headers().get(ETAG).and_then(|x| x.to_str().ok())
@@ -1780,7 +2052,11 @@ fn download(
     if !actual.eq_ignore_ascii_case(&r.hash) {
         return Err(format!("Hash mismatch: {p}"));
     }
-    if target.exists() {
+    // An edit may have landed while the transfer ran. Re-check right before replacing the file so
+    // newer local bytes are preserved instead of being overwritten by this download.
+    if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&actual))? {
+        conflict(root, p, shared, app)?;
+    } else if target.exists() {
         fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
     fs::rename(part, target).map_err(|e| e.to_string())?;
@@ -1921,6 +2197,119 @@ fn delete_remote(
     push(shared, app, "Info", "Delete", p, "Deleted remotely");
     Ok(())
 }
+// resolve_conflict applies the user's choice for one preserved copy. "keep_mine" restores the
+// preserved bytes over the server version and queues them for upload; "keep_server" discards the
+// preserved copy. Both only touch the two known paths, never a guessed filename.
+pub fn resolve_conflict(
+    shared: &Shared,
+    app: &AppHandle,
+    path: &str,
+    action: &str,
+) -> Result<(), String> {
+    let (settings, saved_as) = {
+        let rt = shared.lock().map_err(|e| e.to_string())?;
+        let key = path.to_lowercase();
+        let saved = rt
+            .snapshot
+            .conflicts
+            .iter()
+            .find(|x| x.path.to_lowercase() == key)
+            .map(|x| x.saved_as.clone())
+            .unwrap_or_default();
+        (rt.snapshot.settings.clone(), saved)
+    };
+    if saved_as.is_empty() {
+        return Err("This conflict has no preserved copy on disk.".into());
+    }
+    let root = fs::canonicalize(&settings.sync_folder).map_err(|e| e.to_string())?;
+    apply_conflict_choice(&root, path, &saved_as, action)?;
+    if action == "keep_mine" {
+        if let Ok(mut rt) = shared.lock() {
+            rt.fs_dirty = true;
+        }
+    }
+    note(
+        shared,
+        app,
+        "Info",
+        path,
+        if action == "keep_mine" {
+            "Conflict resolved: kept this device's copy"
+        } else {
+            "Conflict resolved: kept the server copy"
+        },
+    );
+    if let Ok(mut rt) = shared.lock() {
+        let key = path.to_lowercase();
+        rt.snapshot.conflicts.retain(|x| x.path.to_lowercase() != key);
+        let _ = app.emit("state-changed", rt.snapshot.clone());
+    }
+    Ok(())
+}
+
+// apply_conflict_choice moves or removes exactly one preserved copy. "keep_mine" makes the
+// preserved bytes the current file so the next cycle uploads them; "keep_server" drops them.
+fn apply_conflict_choice(root: &Path, path: &str, saved_as: &str, action: &str) -> Result<(), String> {
+    let source = safe(root, saved_as)?;
+    let target = safe(root, path)?;
+    match action {
+        "keep_mine" => {
+            if !source.is_file() {
+                return Err("The preserved copy is no longer on disk.".into());
+            }
+            // Windows rename refuses an existing target, so replace it explicitly. The bytes being
+            // replaced are the server version that already lost this conflict.
+            if target.exists() {
+                fs::remove_file(&target).map_err(|e| e.to_string())?;
+            }
+            fs::rename(&source, &target).map_err(|e| e.to_string())
+        }
+        "keep_server" => {
+            if source.exists() {
+                fs::remove_file(&source).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("Unknown conflict action: {action}")),
+    }
+}
+
+// note records a resolution without re-adding a conflict row for the same path.
+fn note(shared: &Shared, app: &AppHandle, level: &str, path: &str, message: &str) {
+    let item = entry(level, "Sync", path, message);
+    if let Ok(mut rt) = shared.lock() {
+        upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
+        let _ = append_log(&item);
+        save_history(&rt.snapshot);
+        let _ = app.emit("state-changed", rt.snapshot.clone());
+    }
+}
+
+// machine_name identifies this device in conflict filenames so a shared folder shows which
+// computer produced a copy. COMPUTERNAME only exists on Windows, so fall back to the hostname.
+fn machine_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .ok()
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .map(|name| sanitize_machine(&name))
+        .unwrap_or_else(|| "device".into())
+}
+
+// sanitize_machine keeps a conflict filename portable: spaces, dots and slashes in a hostname
+// would otherwise produce awkward or invalid names on another computer.
+fn sanitize_machine(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect();
+    if cleaned.is_empty() {
+        "device".into()
+    } else {
+        cleaned
+    }
+}
+
 fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<(), String> {
     let source = safe(root, p)?;
     if !source.exists() {
@@ -1936,7 +2325,7 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<()
         .map(|x| format!(".{x}"))
         .unwrap_or_default();
     let parent = source.parent().unwrap();
-    let machine = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "device".into());
+    let machine = machine_name();
     for i in 0..1000 {
         let n = if i == 0 { "".into() } else { format!("-{i}") };
         let target = parent.join(format!(
@@ -1945,9 +2334,11 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<()
         ));
         if !target.exists() {
             fs::rename(&source, &target).map_err(|e| e.to_string())?;
-            push(
-                shared,
-                app,
+            let saved_as = target
+                .strip_prefix(root)
+                .map(|x| x.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            let mut item = entry(
                 "Warning",
                 "Conflict",
                 p,
@@ -1956,6 +2347,13 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<()
                     target.file_name().unwrap().to_string_lossy()
                 ),
             );
+            item.saved_as = saved_as;
+            if let Ok(mut rt) = shared.lock() {
+                upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
+                upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
+                let _ = append_log(&item);
+                let _ = app.emit("state-changed", rt.snapshot.clone());
+            }
             return Ok(());
         }
     }
@@ -2144,6 +2542,7 @@ mod tests {
 
     fn change(path: &str, action: &str) -> ChangeEntry {
         ChangeEntry {
+            change_id: "1".into(),
             path: path.into(),
             from: String::new(),
             action: action.into(),
@@ -2155,6 +2554,125 @@ mod tests {
 
     fn baseline(hash: &str, version: &str, path: &str) -> Baseline {
         Baseline { hash: hash.into(), version: version.into(), path: path.into() }
+    }
+
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let path = root.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, data).unwrap();
+    }
+
+    fn hash_of(data: &[u8]) -> String {
+        let mut h = Sha256::new();
+        h.update(data);
+        hex::encode(h.finalize())
+    }
+
+    #[test]
+    fn unedited_local_file_is_replaced_by_a_remote_change() {
+        let root = temp_dir();
+        write(&root, "a.txt", b"synced");
+        let synced = hash(&root.join("a.txt")).unwrap();
+        let b = baseline(&synced, "1", "a.txt");
+        let remote = hash_of(b"remote edit");
+        assert!(!local_conflicts_with_remote(&root, "a.txt", Some(&b), Some(&remote)).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locally_edited_file_is_preserved_against_a_remote_change() {
+        let root = temp_dir();
+        write(&root, "a.txt", b"synced");
+        let b = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
+        write(&root, "a.txt", b"local edit");
+        let remote = hash_of(b"remote edit");
+        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&b), Some(&remote)).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locally_edited_file_is_preserved_against_a_remote_delete() {
+        let root = temp_dir();
+        write(&root, "a.txt", b"synced");
+        let b = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
+        write(&root, "a.txt", b"local edit");
+        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&b), None).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn untracked_local_file_is_never_overwritten() {
+        let root = temp_dir();
+        write(&root, "a.txt", b"created locally");
+        let remote = hash_of(b"created remotely");
+        assert!(local_conflicts_with_remote(&root, "a.txt", None, Some(&remote)).unwrap());
+        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&baseline("", "9", "a.txt")), None)
+            .unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn identical_local_edit_is_not_a_conflict() {
+        let root = temp_dir();
+        write(&root, "a.txt", b"synced");
+        let b = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
+        write(&root, "a.txt", b"same edit");
+        let both = hash_of(b"same edit");
+        assert!(!local_conflicts_with_remote(&root, "a.txt", Some(&b), Some(&both)).unwrap());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn local_copy_identical_to_remote_is_adopted_without_a_transfer() {
+        let root = temp_dir();
+        write(&root, "a.txt", b"same bytes");
+        let h = hash_of(b"same bytes");
+        assert!(local_matches_hash(&root, "a.txt", &h));
+        assert!(local_matches_hash(&root, "a.txt", &h.to_uppercase()));
+        assert!(!local_matches_hash(&root, "a.txt", &hash_of(b"other bytes")));
+        assert!(!local_matches_hash(&root, "a.txt", ""));
+        assert!(!local_matches_hash(&root, "gone.txt", &h));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn conflict_choice_keeps_or_discards_only_the_preserved_copy() {
+        let root = temp_dir();
+        fs::write(root.join("a.txt"), b"server").unwrap();
+        fs::write(root.join("a (conflict dev 20260101-000000).txt"), b"mine").unwrap();
+
+        apply_conflict_choice(
+            &root,
+            "a.txt",
+            "a (conflict dev 20260101-000000).txt",
+            "keep_mine",
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"mine");
+        assert!(!root.join("a (conflict dev 20260101-000000).txt").exists());
+
+        fs::write(root.join("a.txt"), b"server again").unwrap();
+        fs::write(root.join("a (conflict dev 20260101-000000).txt"), b"mine").unwrap();
+        apply_conflict_choice(
+            &root,
+            "a.txt",
+            "a (conflict dev 20260101-000000).txt",
+            "keep_server",
+        )
+        .unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"server again");
+        assert!(!root.join("a (conflict dev 20260101-000000).txt").exists());
+
+        assert!(apply_conflict_choice(&root, "a.txt", "../escape.txt", "keep_mine").is_err());
+        assert!(apply_conflict_choice(&root, "a.txt", "a (conflict dev 20260101-000000).txt", "bogus").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_local_file_never_conflicts() {
+        let root = temp_dir();
+        assert!(!local_conflicts_with_remote(&root, "gone.txt", None, None).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -2294,6 +2812,24 @@ mod tests {
     }
 
     #[test]
+    fn changes_carry_their_own_cursor_id() {
+        // The client advances the cursor per applied change, so each change must expose the
+        // change_id the server assigned to it.
+        let resp: ChangesResponse = serde_json::from_value(serde_json::json!({
+            "change_id": "42",
+            "changes": [
+                {"change_id": "41", "path": "a.txt", "action": "upload", "version": "41",
+                 "hash": "abc"},
+                {"path": "legacy.txt", "action": "delete", "version": "40"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(resp.change_id, "42");
+        assert_eq!(resp.changes[0].change_id, "41");
+        assert!(resp.changes[1].change_id.is_empty(), "missing ids must not crash the client");
+    }
+
+    #[test]
     fn keeps_directory_with_remaining_local_files() {
         let root = temp_dir();
         let nested = root.join("keep");
@@ -2354,5 +2890,92 @@ mod tests {
         value.schedule_interval_minutes = 0;
         value.bandwidth_limit_kib = 10_485_761;
         assert!(validate(&value).is_err());
+    }
+
+    #[test]
+    fn changes_response_reports_truncation_with_legacy_default() {
+        let modern: ChangesResponse = serde_json::from_str(
+            r#"{"changes":[],"change_id":"9","truncated":true}"#,
+        )
+        .unwrap();
+        assert!(modern.truncated);
+        // Servers from before the gap signal omit the field; that must not fail to parse.
+        let legacy: ChangesResponse =
+            serde_json::from_str(r#"{"changes":[],"change_id":"9"}"#).unwrap();
+        assert!(!legacy.truncated);
+    }
+
+    #[test]
+    fn checkpoint_survives_state_round_trip() {
+        let mut state = SyncState::default();
+        state.cursor = "12".into();
+        state.checkpoint = Some(Checkpoint {
+            at: "2026-01-01T00:00:00+00:00".into(),
+            change_id: "12".into(),
+            full: true,
+        });
+        let text = serde_json::to_string(&state).unwrap();
+        let parsed: SyncState = serde_json::from_str(&text).unwrap();
+        let checkpoint = parsed.checkpoint.expect("checkpoint was dropped");
+        assert_eq!(checkpoint.change_id, "12");
+        assert!(checkpoint.full);
+        // State files written before checkpoints existed must still load.
+        let old: SyncState = serde_json::from_str(r#"{"cursor":"4"}"#).unwrap();
+        assert!(old.checkpoint.is_none());
+    }
+
+    #[test]
+    fn machine_names_are_filename_safe() {
+        assert_eq!(sanitize_machine("DESKTOP-7ABC"), "DESKTOP-7ABC");
+        assert_eq!(sanitize_machine("  lev-linux  "), "lev-linux");
+        assert_eq!(sanitize_machine("my mac.local"), "my-mac-local");
+        assert_eq!(sanitize_machine("a/b:c"), "a-b-c");
+        assert_eq!(sanitize_machine("   "), "device");
+    }
+
+    #[test]
+    fn history_survives_a_restart() {
+        let dir = temp_dir();
+        let history = History {
+            last_sync: Some("2026-01-01T10:00:00+00:00".into()),
+            activity: vec![
+                entry("Info", "Upload", "docs/a.txt", "Uploaded"),
+                entry("Conflict", "Sync", "notes.txt", "Kept both copies"),
+            ],
+            failed: vec![entry("Error", "Sync", "big.bin", "Upload failed")],
+            conflicts: vec![entry("Conflict", "Sync", "notes.txt", "Kept both copies")],
+        };
+        write_history(&dir, &history);
+        let restored = read_history(&dir);
+        assert_eq!(restored.last_sync.as_deref(), Some("2026-01-01T10:00:00+00:00"));
+        assert_eq!(restored.activity.len(), 2);
+        assert_eq!(restored.activity[0].path, "docs/a.txt");
+        assert_eq!(restored.failed.len(), 1);
+        assert_eq!(restored.conflicts.len(), 1);
+        // A missing or damaged file must not stop the app from starting.
+        let empty = temp_dir();
+        assert!(read_history(&empty).activity.is_empty());
+        fs::write(empty.join("history.json"), b"not json").unwrap();
+        assert!(read_history(&empty).activity.is_empty());
+    }
+
+    #[test]
+    fn history_is_written_atomically() {
+        let dir = temp_dir();
+        write_history(
+            &dir,
+            &History {
+                activity: vec![entry("Info", "Upload", "a.txt", "Uploaded")],
+                ..Default::default()
+            },
+        );
+        // No stray temp files can be left behind for the next reader to trip over.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|name| name.starts_with("history.tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
     }
 }

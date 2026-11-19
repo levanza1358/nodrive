@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -171,6 +172,19 @@ func TestSecuritySettingsPersist(t *testing.T) {
 	}
 }
 
+func TestBootstrapPasswordFromEnv(t *testing.T) {
+	t.Setenv("NODRIVE_PASSWORD", "12345678")
+	data, state := t.TempDir(), t.TempDir()
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := call(s.login, "POST", "/api/login", `{"password":"12345678"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("bootstrap password rejected: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestChangePasswordPersists(t *testing.T) {
 	s, data, state := testServer(t)
 	w := call(s.changePassword, "POST", "/api/password", `{"current_password":"wrong","new_password":"new-password"}`)
@@ -211,6 +225,62 @@ func TestRestartKeepsMonotonicChangeIDs(t *testing.T) {
 	if w.Code != 200 || second <= first {
 		t.Fatalf("IDs not monotonic: %d then %d (%s)", first, second, w.Body.String())
 	}
+}
+
+func TestChangesCarryPerChangeCursorIDs(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	w := httptest.NewRecorder()
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after=0", nil))
+	if w.Code != 200 {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	var resp struct {
+		Changes []struct {
+			ID    string `json:"change_id"`
+			Path  string `json:"path"`
+			Hash  string `json:"hash"`
+			Value string `json:"version"`
+		} `json:"changes"`
+		ChangeID string `json:"change_id"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Changes) != 2 {
+		t.Fatalf("expected two changes, got %d", len(resp.Changes))
+	}
+	// The client advances its cursor per applied change, so each entry needs its own id and it
+	// must never exceed the cursor the response reports.
+	last := int64(0)
+	for _, c := range resp.Changes {
+		id, err := strconv.ParseInt(c.ID, 10, 64)
+		if err != nil || id == 0 || id <= last {
+			t.Fatalf("change_id %q is not a usable cursor (%v)", c.ID, err)
+		}
+		if id > mustInt(t, resp.ChangeID) {
+			t.Fatalf("change %q is ahead of the response cursor %q", c.ID, resp.ChangeID)
+		}
+		last = id
+	}
+	w = httptest.NewRecorder()
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after="+resp.Changes[0].ID, nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Changes) != 1 || resp.Changes[0].Path != "b.txt" {
+		t.Fatalf("after=%s replayed the wrong changes: %+v", resp.Changes, resp.Changes)
+	}
+}
+
+func mustInt(t *testing.T, v string) int64 {
+	t.Helper()
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		t.Fatalf("not an integer: %q", v)
+	}
+	return n
 }
 
 func TestTombstoneAndRecreate(t *testing.T) {
@@ -368,8 +438,9 @@ func TestConfigAdvertisesV1Capabilities(t *testing.T) {
 	w := httptest.NewRecorder()
 	s.config(w, r)
 	var config struct {
-		AuthEnabled  bool  `json:"auth_enabled"`
-		MaxUpload    int64 `json:"max_upload_bytes"`
+		AuthEnabled  bool   `json:"auth_enabled"`
+		MaxUpload    int64  `json:"max_upload_bytes"`
+		Version      string `json:"version"`
 		Capabilities struct {
 			SyncProtocol         string `json:"sync_protocol"`
 			ManifestTombstones   bool   `json:"manifest_tombstones"`
@@ -381,6 +452,25 @@ func TestConfigAdvertisesV1Capabilities(t *testing.T) {
 	}
 	if config.MaxUpload != s.maxUpload || config.Capabilities.SyncProtocol != "v1" || !config.Capabilities.ManifestTombstones || !config.Capabilities.ConditionalMutations {
 		t.Fatalf("incomplete config capabilities: %#v", config)
+	}
+	if config.Version != buildVersion || config.Version == "" {
+		t.Fatalf("config version = %q, want %q", config.Version, buildVersion)
+	}
+}
+
+func TestHealthReportsVersion(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := httptest.NewRecorder()
+	s.health(w, httptest.NewRequest("GET", "/api/health", nil))
+	var body struct {
+		Status  string `json:"status"`
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != 200 || body.Status != "ok" || body.Version != buildVersion {
+		t.Fatalf("health = %d %s", w.Code, w.Body.String())
 	}
 }
 
@@ -560,6 +650,31 @@ func TestRecycleRestoreAndPermanentDelete(t *testing.T) {
 	w = call(s.recycle, "DELETE", "/api/recycle?path=a.txt", "")
 	if w.Code != 200 || s.meta.Files["a.txt"].Recycled || len(s.meta.Versions["a.txt"]) != 0 {
 		t.Fatalf("permanent delete failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestRecycleListsArchivedSizeAfterDelete(t *testing.T) {
+	s, _, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("hello"), map[string]string{"If-None-Match": "*"})
+	request(s, "DELETE", "/api/v1/files/a.txt", nil, map[string]string{"If-Match": w.Header().Get("ETag")})
+	var body struct {
+		Files []recycleEntry `json:"files"`
+	}
+	w = call(s.recycle, "GET", "/api/recycle", "")
+	if w.Code != 200 {
+		t.Fatalf("recycle list failed: %d %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if len(body.Files) != 1 || body.Files[0].Path != "a.txt" {
+		t.Fatalf("unexpected recycle list: %#v", body.Files)
+	}
+	if body.Files[0].Size != 5 {
+		t.Fatalf("recycle entry should report the archived size, got %d", body.Files[0].Size)
+	}
+	if body.Files[0].Version == "" {
+		t.Fatal("recycle entry has no version")
 	}
 }
 
@@ -869,6 +984,40 @@ func TestSearchStatsAndBatchDelete(t *testing.T) {
 	w = call(s.batchDelete, "POST", "/api/files/batch-delete", `{"paths":["docs/Alpha.txt","beta.txt"]}`)
 	if w.Code != 200 || !s.meta.Files["docs/Alpha.txt"].Deleted || !s.meta.Files["beta.txt"].Deleted {
 		t.Fatalf("batch delete failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestSearchIncludesDirectories(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/projects/Alpha.txt", strings.NewReader("1"), map[string]string{"If-None-Match": "*"})
+	w := call(s.search, "GET", "/api/files/search?q=proj", "")
+	if w.Code != 200 {
+		t.Fatalf("search failed: %d %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Files []struct {
+			Path        string `json:"path"`
+			Name        string `json:"name"`
+			IsDirectory bool   `json:"is_directory"`
+			Version     string `json:"version"`
+		} `json:"files"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("search body: %v %s", err, w.Body.String())
+	}
+	var dir *struct {
+		Path        string `json:"path"`
+		Name        string `json:"name"`
+		IsDirectory bool   `json:"is_directory"`
+		Version     string `json:"version"`
+	}
+	for i := range out.Files {
+		if out.Files[i].Path == "projects" {
+			dir = &out.Files[i]
+		}
+	}
+	if dir == nil || !dir.IsDirectory || dir.Version == "" || dir.Name != "projects" {
+		t.Fatalf("search did not return the folder: %s", w.Body.String())
 	}
 }
 
@@ -1195,17 +1344,32 @@ func TestStartupKeepsCaseDuplicatesWithDifferentContent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The volume is case-insensitive, so both keys name one file: the stale alias must go
-	// while the real bytes stay untouched.
-	if _, ok := s2.meta.Files["Note.txt"]; !ok {
-		t.Fatal("live entry was dropped")
+	if runtime.GOOS == "windows" {
+		if _, ok := s2.meta.Files["Note.txt"]; !ok {
+			t.Fatal("live entry was dropped")
+		}
+		if _, ok := s2.meta.Files["note.txt"]; ok {
+			t.Fatalf("stale alias survived: %v", s2.meta.Files)
+		}
+		body, err := os.ReadFile(filepath.Join(data, "Note.txt"))
+		if err != nil || string(body) != "one" {
+			t.Fatalf("content lost: %q %v", body, err)
+		}
+		return
 	}
-	if _, ok := s2.meta.Files["note.txt"]; ok {
-		t.Fatalf("stale alias survived: %v", s2.meta.Files)
+	// The two spellings are distinct files on this volume and their content differs, so neither
+	// may be discarded: both entries survive and the live bytes are untouched.
+	for _, path := range []string{"Note.txt", "note.txt"} {
+		if _, ok := s2.meta.Files[path]; !ok {
+			t.Fatalf("%s was dropped: %v", path, s2.meta.Files)
+		}
 	}
 	body, err := os.ReadFile(filepath.Join(data, "Note.txt"))
 	if err != nil || string(body) != "one" {
 		t.Fatalf("content lost: %q %v", body, err)
+	}
+	if got := s2.meta.Files["note.txt"].Hash; got != "0f0f0f" {
+		t.Fatalf("conflicting alias was rewritten: %s", got)
 	}
 }
 
@@ -1279,8 +1443,8 @@ func TestStartupMergesEveryCaseDuplicateKindAtOnce(t *testing.T) {
 	if _, ok := s2.meta.Directories["Test"]; !ok {
 		t.Fatalf("surviving directory was dropped: %v", s2.meta.Directories)
 	}
-	for name, want := range map[string]string{"Test\\a.txt": "alpha", "Test\\b.txt": "bravo", "Note.txt": "same", "Other.txt": "conflict"} {
-		body, err := os.ReadFile(filepath.Join(data, name))
+	for name, want := range map[string]string{"Test/a.txt": "alpha", "Test/b.txt": "bravo", "Note.txt": "same", "Other.txt": "conflict"} {
+		body, err := os.ReadFile(filepath.Join(data, filepath.FromSlash(name)))
 		if err != nil || string(body) != want {
 			t.Fatalf("%s content: %q %v", name, body, err)
 		}
@@ -1327,5 +1491,206 @@ func TestSharePasswordExpiryLimitAndPersistence(t *testing.T) {
 	w = call(s2.publicShare, "GET", "/api/public/share/"+sh.Token+"?password=pw", "")
 	if w.Code != 404 {
 		t.Fatalf("expired share accepted: %d", w.Code)
+	}
+}
+
+func TestChangesReportTruncatedFeed(t *testing.T) {
+	s, _, _ := testServer(t)
+	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {
+		w := request(s, "PUT", "/api/v1/files/"+name, strings.NewReader("x"), map[string]string{"If-None-Match": "*"})
+		if w.Code != 200 {
+			t.Fatalf("setup upload failed: %d %s", w.Code, w.Body.String())
+		}
+	}
+	// Drop the two oldest retained changes to emulate the capped log after a long absence.
+	s.mu.Lock()
+	trimmed := append([]change(nil), s.meta.Changes[2:]...)
+	s.meta.Changes = trimmed
+	oldest := trimmed[0].ID
+	s.mu.Unlock()
+
+	var resp struct {
+		Changes      []change `json:"changes"`
+		OldestChange string   `json:"oldest_change_id"`
+		Truncated    bool     `json:"truncated"`
+		ChangeID     string   `json:"change_id"`
+	}
+	w := httptest.NewRecorder()
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after=0", nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	// A cursor before the retained window must be told it missed changes; silently returning the
+	// partial list would let the client advance past them.
+	if !resp.Truncated || resp.OldestChange != oldest {
+		t.Fatalf("gap not reported: truncated=%v oldest=%q want %q", resp.Truncated, resp.OldestChange, oldest)
+	}
+	if len(resp.Changes) != len(trimmed) {
+		t.Fatalf("expected %d retained changes, got %d", len(trimmed), len(resp.Changes))
+	}
+
+	w = httptest.NewRecorder()
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after="+oldest, nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Truncated {
+		t.Fatal("a cursor inside the retained window must not be reported as truncated")
+	}
+	if len(resp.Changes) != len(trimmed)-1 {
+		t.Fatalf("expected %d changes after the oldest, got %d", len(trimmed)-1, len(resp.Changes))
+	}
+
+	w = httptest.NewRecorder()
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after="+resp.ChangeID, nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Truncated || len(resp.Changes) != 0 {
+		t.Fatalf("up-to-date cursor must be quiet: truncated=%v changes=%d", resp.Truncated, len(resp.Changes))
+	}
+}
+
+func TestEmptyChangeLogWithCursorIsTruncated(t *testing.T) {
+	s, _, _ := testServer(t)
+	s.mu.Lock()
+	s.meta.NextID = 42
+	s.meta.Changes = nil
+	s.mu.Unlock()
+	w := httptest.NewRecorder()
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after=7", nil))
+	var resp struct {
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Truncated {
+		t.Fatal("an emptied log must report the gap instead of an empty update")
+	}
+}
+
+func TestCursorAheadOfServerIsTruncated(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	w := httptest.NewRecorder()
+	// Restoring an older backup leaves the client holding a cursor this server never issued.
+	s.changesV1(w, httptest.NewRequest("GET", "/api/v1/changes?after=999", nil))
+	var resp struct {
+		Truncated bool `json:"truncated"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Truncated {
+		t.Fatal("a cursor ahead of the server must force a rebuild")
+	}
+}
+
+func TestVersionHistoryIsCapped(t *testing.T) {
+	s, _, state := testServer(t)
+	s.maxVersions = 2
+	etag := ""
+	for i, body := range []string{"one", "two", "three", "four"} {
+		headers := map[string]string{"If-None-Match": "*"}
+		if i > 0 {
+			headers = map[string]string{"If-Match": etag}
+		}
+		w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader(body), headers)
+		if w.Code != 200 {
+			t.Fatalf("upload %d failed: %d %s", i, w.Code, w.Body.String())
+		}
+		etag = w.Header().Get("ETag")
+	}
+	s.mu.Lock()
+	versions := append([]versionEntry(nil), s.meta.Versions["a.txt"]...)
+	s.mu.Unlock()
+	if len(versions) != 2 {
+		t.Fatalf("expected history capped at 2, got %d", len(versions))
+	}
+	// The dropped entries must not leave their blobs behind, or the cap would not reclaim disk.
+	entries, err := os.ReadDir(filepath.Join(state, "versions"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := map[string]bool{}
+	for _, v := range versions {
+		live[v.Blob] = true
+	}
+	for _, entry := range entries {
+		if !live[entry.Name()] {
+			t.Fatalf("orphaned version blob %q still on disk", entry.Name())
+		}
+	}
+}
+
+func TestVersionHistoryCanBeUnlimited(t *testing.T) {
+	t.Setenv("NODRIVE_PASSWORD", "test-password")
+	t.Setenv("MAX_VERSIONS_PER_FILE", "0")
+	data, state := t.TempDir(), t.TempDir()
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag := ""
+	for i := 0; i < 4; i++ {
+		headers := map[string]string{"If-None-Match": "*"}
+		if i > 0 {
+			headers = map[string]string{"If-Match": etag}
+		}
+		w := request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("v"), headers)
+		if w.Code != 200 {
+			t.Fatalf("upload %d failed: %d %s", i, w.Code, w.Body.String())
+		}
+		etag = w.Header().Get("ETag")
+	}
+	if len(s.meta.Versions["a.txt"]) != 3 {
+		t.Fatalf("MAX_VERSIONS_PER_FILE=0 must keep every version, got %d", len(s.meta.Versions["a.txt"]))
+	}
+}
+
+func TestIndexReferencesHashedAssets(t *testing.T) {
+	s, _, _ := testServer(t)
+	web := t.TempDir()
+	if err := os.WriteFile(filepath.Join(web, "index.html"), []byte(`<link rel="stylesheet" href="/styles.css"><script src="/app.js"></script>`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(web, "app.js"), []byte("console.log(1)"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(web, "styles.css"), []byte("body{}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEB_DIR", web)
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	body := w.Body.String()
+	// A CDN may keep an unhashed /app.js for hours. Changing the URL on deploy makes the stale
+	// copy unreachable instead of pairing old JavaScript with a new page.
+	if !strings.Contains(body, `/app.js?v=`) || !strings.Contains(body, `/styles.css?v=`) {
+		t.Fatalf("asset versions missing: %s", body)
+	}
+	if strings.Contains(body, `href="/styles.css"`) || strings.Contains(body, `src="/app.js"`) {
+		t.Fatalf("unversioned asset reference left in place: %s", body)
+	}
+}
+
+func TestStaticAssetsAreRevalidated(t *testing.T) {
+	s, _, _ := testServer(t)
+	web := t.TempDir()
+	if err := os.WriteFile(filepath.Join(web, "index.html"), []byte("<!doctype html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WEB_DIR", web)
+	mux := s.routes()
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, httptest.NewRequest("GET", "/", nil))
+	if w.Code != 200 {
+		t.Fatalf("static file not served: %d %s", w.Code, w.Body.String())
+	}
+	// Without this, a CDN in front of the server can keep old JavaScript for hours after an
+	// upgrade and pair it with a freshly deployed index.html.
+	if got := w.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want no-cache", got)
 	}
 }

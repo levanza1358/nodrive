@@ -6,18 +6,27 @@ Base URL: `/api`. Unless marked public, endpoints require `Authorization: Bearer
 
 - `POST /login` — body `{"password":"..."}`; returns `{"token":"...","expires_in":86400}`.
 - `POST /password` — authenticated; body `{"current_password":"...","new_password":"..."}`; persists the new login password.
-- `GET /health` — public health check.
-- `GET /config` — public client configuration and capability flags.
+- `GET /health` — public health check: `{"status":"ok","version":"0.1.0"}`.
+- `GET /config` — public client configuration and capability flags, including `version`; the web sidebar shows it.
 - `GET /security` — authenticated; returns `{"login_rate_limit":5,"default_login_rate_limit":5}`.
 - `POST /security` — authenticated; body `{"login_rate_limit":0}`; `0` disables the login block. The value persists in `state.json` and clears current counters.
 
 Login tokens are signed, expire after 24 hours, and are not JWTs. By default five failed logins from one **remote** address cause a one-minute block. Loopback clients (`127.0.0.1`, `::1`, `localhost`) are always exempt. The threshold can be changed at runtime through `POST /security` or at startup with `LOGIN_RATE_LIMIT`; `0` disables it.
 
+## Office editor (optional)
+
+When `COLLABORA_URL` and `NODRIVE_PUBLIC_URL` are configured, authenticated
+`POST /office/open` with `{"path":"docs/file.docx"}` returns a short-lived
+Collabora editor URL and WOPI access token. The token is limited to the selected
+file and expires after 24 hours. NoDrive's WOPI endpoints are internal to the
+editor flow; they do not accept the normal bearer token. Configure Collabora's
+WOPI host allowlist to the exact NoDrive HTTPS hostname.
+
 ## Sync protocol v1
 
 - `GET /v1/meta` — protocol metadata, current `change_id`, upload limit (`max_upload_bytes`, `0` means unlimited).
 - `GET /v1/manifest` — file and directory states, including delete tombstones, keyed by path.
-- `GET /v1/changes?after=ID` — ordered changes after a decimal change ID. Directory changes include `is_directory: true`. A case-only rename appears as a single `rename` change carrying `from` (the previous spelling) and `path` (the new one).
+- `GET /v1/changes?after=ID` — ordered changes after a decimal change ID. Directory changes include `is_directory: true`. A case-only rename appears as a single `rename` change carrying `from` (the previous spelling) and `path` (the new one). The response reports `change_id` (the cursor to store), `oldest_change_id` (the oldest change still retained), and `truncated`. `truncated: true` means `after` predates the retained log, or is ahead of `change_id` (a server restored from an older backup) — in both cases the change list cannot bring the client up to date, so it must rebuild from `/v1/manifest` rather than advancing its cursor.
 - `GET /v1/files/{path}` — download current content and `ETag`.
 - `PUT /v1/files/{path}` — upload raw content. Requires `If-None-Match: *` for a new path or `If-Match: "VERSION"` for known state. Parent folders are registered with their own version, so they can later be deleted conditionally. A path that matches stored state except for letter case is funnelled to the stored spelling, which the response echoes in `path`; the server never holds two names that differ only by case.
 - `DELETE /v1/files/{path}` — requires `If-Match: "VERSION"`; creates a tombstone and recycle entry. Any letter case of a stored path resolves to that entry.
@@ -43,7 +52,7 @@ Stale preconditions return `412`; missing mutation preconditions return `428`.
 - `POST /files/download-zip` — body `{"paths":["a.txt","folder"]}`; streams a ZIP of files and whole folders.
 - `DELETE /files/delete?path=file` — move a file to trash.
 - `POST /files/batch-delete` — body `{"paths":["a.txt","b.txt"]}`. The complete batch is validated and committed atomically; files and metadata are restored if staging or persistence fails.
-- `GET /files/search?q=text` — case-insensitive path search; returns `{"files":{"path":STATE}}`.
+- `GET /files/search?q=text` — case-insensitive path search across files and folders; returns `{"files":[ENTRY]}` where each entry is `{name, path, is_directory, version, hash?, size?, modified_at}`, sorted by path. Directories are included so a result can be opened like a normal folder.
 
 ## Recycle bin
 
@@ -69,6 +78,8 @@ matching `If-Match` version.
 - `POST /versions` — restore with body `{"path":"file","version":"VERSION"}`.
 
 Current content is archived before overwrite, delete, and rename. Restoring a retained version creates a new current version rather than rewriting history.
+
+Version history is capped at 100 entries per path (`MAX_VERSIONS_PER_FILE`; `0` keeps unlimited history). The oldest entries and their blobs are dropped first, so a frequently edited file cannot fill the server disk.
 
 ## Storage statistics
 

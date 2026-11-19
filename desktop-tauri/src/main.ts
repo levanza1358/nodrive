@@ -14,6 +14,7 @@ type Activity = {
   progress: number | null;
   transferred: number;
   total: number | null;
+  saved_as: string;
 };
 
 type Settings = {
@@ -26,6 +27,12 @@ type Settings = {
   schedule_interval_minutes: number;
 };
 
+type Checkpoint = {
+  at: string;
+  change_id: string;
+  full: boolean;
+};
+
 type Snapshot = {
   status: string;
   running: boolean;
@@ -34,12 +41,25 @@ type Snapshot = {
   activity: Activity[];
   failed: Activity[];
   conflicts: Activity[];
+  checkpoint: Checkpoint | null;
 };
 
 type BuildInfo = {
   version: string;
   build: string;
 };
+
+type PlatformInfo = {
+  os: string;
+  secret_store: string;
+  autostart: string;
+};
+
+const platform: PlatformInfo = { os: "", secret_store: "this computer", autostart: "Start at login" };
+
+function syncFolderPlaceholder(): string {
+  return platform.os === "windows" ? "C:\\Users\\You\\NoDrive" : `${platform.os === "macos" ? "/Users/You" : "/home/you"}/NoDrive`;
+}
 
 type Page = "overview" | "activity" | "conflicts" | "settings";
 
@@ -73,13 +93,13 @@ root.innerHTML = `
 
       <section class="page active" data-view="overview">
         <header class="page-header">
-          <div><p class="eyebrow">PERSONAL CLOUD</p><h1>Welcome back</h1><p class="subtitle">Your local and server files stay in sync.</p></div>
+          <div><h1>Overview</h1><p class="subtitle">Local and server files stay in sync.</p></div>
           <button id="syncButton" class="button primary" disabled><span id="syncButtonIcon" class="ico">${icon("play")}</span><span id="syncButtonText">Loading</span></button>
         </header>
 
-        <section class="hero-card">
+        <section class="sync-panel">
           <div class="sync-visual"><div id="heroIcon" class="sync-icon paused">${icon("activity")}</div><span id="heroPulse" class="pulse hidden"></span></div>
-          <div class="hero-copy"><div class="status-line"><span id="heroStatus">Setting up NoDrive</span><span id="heroPill" class="status-pill paused">Loading</span></div><p id="heroDetail">Reading app settings…</p><p id="lastSync" class="last-sync">Never synced</p></div>
+          <div class="sync-copy"><div class="status-line"><span id="heroStatus">Setting up NoDrive</span><span id="heroPill" class="status-pill paused">Loading</span></div><p id="heroDetail">Reading app settings…</p><p id="lastSync" class="last-sync">Never synced</p></div>
           <button id="retryButton" class="button secondary hidden">Try again</button>
         </section>
 
@@ -96,24 +116,24 @@ root.innerHTML = `
       </section>
 
       <section class="page" data-view="activity">
-        <header class="page-header compact"><div><p class="eyebrow">HISTORY</p><h1>Activity</h1><p class="subtitle">Monitor transfers and sync issues.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
+        <header class="page-header compact"><div><h1>Activity</h1><p class="subtitle">Monitor transfers and sync issues.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
         <div class="filter-tabs" role="tablist" aria-label="Activity filter"><button class="active" data-filter="all" role="tab">All <span id="allCount">0</span></button><button data-filter="failed" role="tab">Failed <span id="filterFailedCount">0</span></button></div>
         <section class="panel list-panel"><div id="activityList" class="activity-list full"></div></section>
       </section>
 
       <section class="page" data-view="conflicts">
-        <header class="page-header compact"><div><p class="eyebrow">DATA PROTECTION</p><h1>Conflicts</h1><p class="subtitle">NoDrive preserves a local copy when both sides change.</p></div><button id="conflictFolderButton" class="button secondary">Open sync folder</button></header>
-        <div class="info-banner"><span class="ico">${icon("info")}</span><p><strong>Your data stays safe.</strong> Conflict files receive a unique name so they do not overwrite the server version. Review, merge, or delete them manually.</p></div>
+        <header class="page-header compact"><div><h1>Conflicts</h1><p class="subtitle">A local copy is preserved when both sides change.</p></div><button id="conflictFolderButton" class="button secondary">Open sync folder</button></header>
+        <div class="info-banner"><span class="ico">${icon("info")}</span><p><strong>Your data stays safe.</strong> When both sides changed, your copy is renamed instead of overwriting either version. <strong>Keep mine</strong> makes your copy the current file and uploads it; <strong>Discard my copy</strong> leaves the server version in place.</p></div>
         <section class="panel list-panel"><div id="conflictList" class="activity-list full"></div></section>
       </section>
 
       <section class="page" data-view="settings">
-        <header class="page-header compact"><div><p class="eyebrow">CONFIGURATION</p><h1>Settings</h1><p class="subtitle">Configure the server, local folder, and app behavior.</p></div></header>
+        <header class="page-header compact"><div><h1>Settings</h1><p class="subtitle">Server, local folder, and app behavior.</p></div></header>
         <form id="settingsForm" class="settings-layout">
-          <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><div><h2>Server connection</h2><p>Credentials are securely stored in Windows Credential Manager.</p></div></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS is required except for localhost development servers.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to use the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="C:\\Users\\You\\NoDrive" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise sync runs at this interval while resumed.</p><label class="switch-row"><span><strong>Start with Windows</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
-          <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><div><h2>Reset client data</h2><p>Return this app to its factory state.</p></div></div><p class="field-help">Removes the saved server, password, sync baselines, and logs from this computer, and turns off start with Windows. Files already synchronized are <strong>not</strong> deleted: they stay on this PC and on the server. After a reset you link a new empty folder.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><div><h2>Server connection</h2><p>Credentials are securely stored in <span id="secretStoreHint">this computer's credential store</span>.</p></div></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS is required except for localhost development servers.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to use the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise the server is checked at this interval while resumed; local edits sync as soon as they settle.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
+          <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><div><h2>Reset client data</h2><p>Return this app to its factory state.</p></div></div><p class="field-help">Removes the saved server, password, sync baselines, and logs from this computer, and turns off <span id="autostartResetHint">start at login</span>. Files already synchronized are <strong>not</strong> deleted: they stay on this PC and on the server. After a reset you link a new empty folder.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
           <div class="save-bar" id="saveBar" data-dirty="false"><div><strong id="saveTitle">Unsaved changes</strong><span id="saveHint">Save to restart sync with the new configuration.</span></div><button id="saveButton" type="submit" class="button primary">Save settings</button></div>
         </form>
       </section>
@@ -124,7 +144,7 @@ root.innerHTML = `
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
       <h2 id="confirmTitle">Reset NoDrive to factory settings?</h2>
       <div id="confirmBody">
-        <p>The saved server, password, sync baselines, and logs on this computer are removed, and start with Windows is turned off.</p>
+        <p>The saved server, password, sync baselines, and logs on this computer are removed, and start at login is turned off.</p>
         <p><strong>Synchronized files are kept</strong>, both on this PC and on the server. After the reset you link a new empty folder.</p>
       </div>
       <label class="confirm-field" for="confirmPhrase">Type <strong>RESET</strong> to confirm</label>
@@ -177,6 +197,18 @@ const formatTime = (value: string | null) => {
   return Number.isNaN(date.getTime()) ? value : `Last successful sync ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(date)}`;
 };
 
+// checkpointLabel shows how far this device has caught up, so "synced" is a concrete change
+// number instead of an unverifiable "just now".
+const checkpointLabel = (value: Snapshot) => {
+  const checkpoint = value.checkpoint;
+  if (!checkpoint) return formatTime(value.last_sync);
+  const date = new Date(checkpoint.at);
+  const when = Number.isNaN(date.getTime())
+    ? checkpoint.at
+    : new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(date);
+  return `Synced to change ${checkpoint.change_id} · ${when}`;
+};
+
 const categoryIcon = (category: string) => {
   if (/upload/i.test(category)) return icon("upload");
   if (/download/i.test(category)) return icon("download");
@@ -212,6 +244,28 @@ const activityDetail = (item: Activity) => {
   return `${verb} · ${escapeHtml(size)}${item.progress === null ? "" : ` · ${item.progress}%`}`;
 };
 
+const conflictMarkup = (items: Activity[]) => {
+  if (!items.length) return `<div class="empty-state"><span class="ico">${icon("check")}</span><h3>No conflicts</h3><p>All changes synced without conflicts.</p></div>`;
+  return items.map((item) => {
+    const saved = item.saved_as ? `Your copy was saved as ${escapeHtml(item.saved_as)} · ${escapeHtml(item.time)}` : escapeHtml(item.message);
+    const action = (name: "keep_mine" | "keep_server", label: string, danger = false) => `<button class="text-button${danger ? " danger" : ""}" type="button" data-conflict="${escapeHtml(item.path)}" data-action="${name}" aria-label="${label} for ${escapeHtml(item.path)}"${item.saved_as ? "" : " disabled"}>${label}</button>`;
+    return `<article class="activity-item warning conflict-row"><span class="activity-icon conflict">${icon("conflicts")}</span><div><strong>${escapeHtml(item.path)}</strong><span>${saved}</span></div><div class="conflict-actions">${action("keep_mine", "Keep mine")}${action("keep_server", "Discard my copy", true)}</div></article>`;
+  }).join("");
+};
+
+// pendingDiscard tracks the conflict whose discard is armed. The list re-renders on every
+// snapshot, so the armed label is re-applied instead of living only on the old button element.
+let pendingDiscard = "";
+
+function applyDiscardArm() {
+  const buttons = document.querySelectorAll<HTMLButtonElement>("#conflictList button[data-action='keep_server']");
+  buttons.forEach((button) => {
+    const armed = button.dataset.conflict?.toLowerCase() === pendingDiscard;
+    button.textContent = armed ? "Confirm discard" : "Discard my copy";
+    button.setAttribute("aria-label", armed ? `Confirm discarding your copy of ${button.dataset.conflict}` : `Discard my copy of ${button.dataset.conflict}`);
+  });
+}
+
 const activityMarkup = (items: Activity[], emptyTitle: string, emptyText: string) => {
   if (!items.length) return `<div class="empty-state"><span class="ico">${icon("check")}</span><h3>${emptyTitle}</h3><p>${emptyText}</p></div>`;
   return items.map((item) => `<article class="activity-item ${item.level.toLowerCase()}${item.active ? " active" : ""}">${item.active ? progressRing(item) : `<span class="activity-icon ${item.category.toLowerCase()}">${categoryIcon(item.category)}</span>`}<div><strong>${escapeHtml(item.path || item.message)}</strong><span>${activityDetail(item)}</span></div><span class="level-dot" title="${escapeHtml(item.level)}"></span></article>`).join("");
@@ -230,7 +284,7 @@ function render(value: Snapshot) {
   element("heroPill").className = `status-pill ${tone}`;
   element("heroIcon").className = `sync-icon ${tone}`;
   element("heroDetail").textContent = detailFor(value.status, value.running);
-  element("lastSync").textContent = formatTime(value.last_sync);
+  element("lastSync").textContent = checkpointLabel(value);
   element("heroPulse").classList.toggle("hidden", tone !== "syncing");
   element("retryButton").classList.toggle("hidden", tone !== "error");
 
@@ -250,7 +304,8 @@ function render(value: Snapshot) {
   element("allCount").textContent = String(value.activity.length);
   element("filterFailedCount").textContent = String(value.failed.length);
   renderActivityList();
-  element("conflictList").innerHTML = activityMarkup(value.conflicts, "No conflicts", "All changes synced without conflicts.");
+  element("conflictList").innerHTML = conflictMarkup(value.conflicts);
+  applyDiscardArm();
   fillSettings(value.settings);
 }
 
@@ -354,6 +409,23 @@ async function resetClient() {
   await run(async () => { render(await invoke<Snapshot>("reset_client")); navigate("settings"); toast("Client reset to factory settings"); }, "Could not reset client");
 }
 
+async function resolveConflict(path: string, action: string) {
+  // Discarding deletes the preserved copy, so the first click only arms the button.
+  if (action === "keep_server" && pendingDiscard !== path.toLowerCase()) {
+    pendingDiscard = path.toLowerCase();
+    applyDiscardArm();
+    window.setTimeout(() => {
+      if (pendingDiscard === path.toLowerCase()) { pendingDiscard = ""; applyDiscardArm(); }
+    }, 4000);
+    return;
+  }
+  pendingDiscard = "";
+  await run(async () => {
+    render(await invoke<Snapshot>("resolve_conflict", { path, action }));
+    toast(action === "keep_mine" ? "Your copy is now the current file" : "Preserved copy discarded");
+  }, "Could not resolve the conflict");
+}
+
 async function clearActivity() {
   await run(async () => { render(await invoke<Snapshot>("clear_activity")); toast("Activity cleared"); }, "Could not clear activity");
 }
@@ -381,6 +453,7 @@ async function saveSettings(event: SubmitEvent) {
       scheduleIntervalMinutes: Number(element<HTMLInputElement>("scheduleInterval").value),
     });
     render(value);
+    void refreshStamp(value.settings.server_url);
     setDirty(false);
     toast("Settings saved successfully");
   }, "Could not save settings");
@@ -437,6 +510,10 @@ document.addEventListener("keydown", (event) => {
 });
 element("openFolderButton").addEventListener("click", openFolder);
 element("conflictFolderButton").addEventListener("click", openFolder);
+element("conflictList").addEventListener("click", (event) => {
+  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-conflict]");
+  if (button && !button.disabled) void resolveConflict(button.dataset.conflict ?? "", button.dataset.action ?? "");
+});
 element("openLogButton").addEventListener("click", () => run(() => invoke("open_log"), "Could not open log"));
 element("dismissAlert").addEventListener("click", hideAlert);
 element("settingsForm").addEventListener("submit", saveSettings);
@@ -467,13 +544,48 @@ async function initialize() {
   await listen<Snapshot>("state-changed", (event) => render(event.payload));
   await run(async () => render(await invoke<Snapshot>("get_snapshot")), "NoDrive failed to load");
   try {
-    const info = await invoke<BuildInfo>("build_info");
-    const stamp = element("buildStamp");
-    stamp.textContent = `v${info.version} · build ${info.build}`;
-    stamp.title = `Version ${info.version}, build ${info.build}`;
+    const info = await invoke<PlatformInfo>("platform_info");
+    Object.assign(platform, info);
+    element("secretStoreHint").textContent = info.secret_store;
+    element("autostartLabel").textContent = info.autostart;
+    element("autostartResetHint").textContent = info.autostart.toLowerCase();
+    element<HTMLInputElement>("syncFolder").placeholder = syncFolderPlaceholder();
+  } catch {
+    platform.os = "";
+  }
+  try {
+    await refreshStamp(storeUrl());
   } catch {
     element("buildStamp").textContent = "";
   }
+}
+
+async function refreshStamp(serverUrl: string) {
+  const info = await invoke<BuildInfo>("build_info");
+  renderStamp(info.version, info.build, await serverVersion(serverUrl));
+}
+
+function storeUrl(): string {
+  const input = element<HTMLInputElement>("serverUrl").value.trim();
+  return input || snapshot?.settings.server_url || "";
+}
+
+// The app version is always known; the server release is fetched separately so a slow or offline
+// server delays only the footer text, never startup.
+async function serverVersion(serverUrl: string): Promise<string | null> {
+  if (!serverUrl) return null;
+  try {
+    return (await invoke<string | null>("server_version", { serverUrl })) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function renderStamp(appVersion: string, build: string, server: string | null) {
+  const stamp = element("buildStamp");
+  const text = `App v${appVersion}${server ? ` · server v${server}` : ""}`;
+  stamp.textContent = text;
+  stamp.title = `App version ${appVersion}, build ${build}${server ? `, server version ${server}` : ", server version unavailable"}`;
 }
 
 void initialize();

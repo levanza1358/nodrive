@@ -1,6 +1,6 @@
 # NoDrive Desktop — Tauri
 
-Primary Windows desktop client, built with Tauri 2, Rust, and vanilla TypeScript.
+Desktop client for Windows and Linux, built with Tauri 2, Rust, and vanilla TypeScript.
 
 ## Features
 
@@ -14,8 +14,8 @@ Primary Windows desktop client, built with Tauri 2, Rust, and vanilla TypeScript
 - Resumable chunked uploads and HTTP Range partial downloads.
 - Durable empty-directory synchronization.
 - Folder deletions mirror only empty directories locally, matching the server's Google Drive style trash: a folder trashed on the server never removes local files that still exist.
-- Continuous or minute-based sync schedule, pause/resume, tray, and Windows autostart.
-- Password storage in Windows Credential Manager.
+- Continuous or minute-based sync schedule, pause/resume, tray, and autostart on sign-in.
+- Password storage in Windows Credential Manager, or a `0600` file in the app data folder on Linux.
 - Connection test performs a full authentication check: server reachability (`/api/health`), whether authentication is required (`/api/config`), password match (`POST /api/login`), and real sync access with the returned token (`/api/v1/manifest`).
 - Sync login failures show a clear message (incorrect password / temporary lockout) instead of a bare HTTP status.
 - HTTPS required for remote servers; HTTP accepted only on loopback.
@@ -31,6 +31,42 @@ npm run tauri dev
 ```
 
 The local server default is `http://localhost:1325`.
+
+## Linux
+
+The same client builds and runs on Linux; only the platform integration differs.
+
+```sh
+# Fedora
+sudo dnf install cargo gcc gcc-c++ nodejs npm gtk3-devel webkit2gtk4.1-devel \
+    libsoup3-devel libayatana-appindicator-gtk3-devel librsvg2-devel openssl-devel
+# Debian/Ubuntu equivalent
+sudo apt install cargo build-essential nodejs npm libgtk-3-dev libwebkit2gtk-4.1-dev \
+    libayatana-appindicator3-dev librsvg2-dev
+
+cd desktop-tauri
+npm install
+npm run tauri dev
+```
+
+Build artifacts for the current platform:
+
+```sh
+./scripts/build-client-linux.sh
+```
+
+It writes `dist/nodrive`, `dist/NoDrive_0.1.0_amd64.deb`, and
+`dist/NoDrive-0.1.0-1.x86_64.rpm`. AppImage is skipped because it needs FUSE and
+downloads `linuxdeploy` helpers at build time; install the deb or rpm instead.
+
+| Platform | Saved password | Autostart | Open folder |
+|---|---|---|---|
+| Windows | Credential Manager | `HKCU\...\Run` | `explorer` |
+| Linux | `~/.local/share/NoDrive/password` (mode `0600`) | `~/.config/autostart/nodrive.desktop` | `xdg-open` |
+
+Linux skips the system keyring on purpose: a Secret Service daemon is not
+guaranteed to run on every desktop, and a missing one would fail silently and
+lose the saved password. The file is readable only by the owning user.
 
 ## Release build
 
@@ -59,6 +95,8 @@ ever contains the current build. `dist/` is Git-ignored.
 - Excluded content is neither transferred nor deleted.
 - Bandwidth `0` means unlimited; a positive value limits aggregate transfer traffic within the sync cycle.
 - Schedule interval `0` uses continuous polling; a positive value runs a cycle at that minute interval while resumed.
+- A folder watcher wakes the worker about 1.5 s after local edits settle, so saving a file does not
+  wait for the interval. Excluded paths and the client's own `.nodrive-*`/`*.nodrive-part` files are ignored.
 
 ## Activity list
 
@@ -108,8 +146,8 @@ binary that is actually running, which makes it easy to confirm whether a rebuil
 **Settings → Reset client data** returns the app to its factory state. Because it is irreversible,
 the confirmation modal requires typing `RESET` exactly; the destructive button stays disabled until
 the word matches, and pressing Enter in the field confirms only when it does. It removes
-`settings.json`, the saved password from Windows Credential Manager, every profile baseline under
-`profiles\`, and the log files, then turns off start with Windows and pauses sync.
+`settings.json`, the saved password (Windows Credential Manager, or the `password` file on Linux),
+every profile baseline under `profiles\`, and the log files, then turns off autostart and pauses sync.
 
 Synchronized content is never touched: files stay on this computer and on the server. After a reset
 you link a new empty folder, and the first cycle downloads the server contents into it.
@@ -152,7 +190,7 @@ not have: `Other.zip` stayed on the server while the client reported `Deleted re
 
 ## Troubleshooting
 
-- **Sync shows "401 Unauthorized" / "login failed: password is incorrect"**: the password stored in Windows Credential Manager no longer matches the server password (usually because the server password was changed via the web UI). Fix: open **Settings**, re-enter the current server password, and click **Save settings**. **Test connection** verifies the password too, so a green result means reachability, password match, and sync access are all confirmed.
+- **Sync shows "401 Unauthorized" / "login failed: password is incorrect"**: the saved password (Windows Credential Manager, or the `password` file on Linux) no longer matches the server password (usually because the server password was changed via the web UI). Fix: open **Settings**, re-enter the current server password, and click **Save settings**. **Test connection** verifies the password too, so a green result means reachability, password match, and sync access are all confirmed.
 - **"login temporarily blocked"**: the server rate-limits login after 5 wrong attempts for one minute. Wait, then save the correct password.
 - On an authentication failure the worker **pauses sync automatically** (status `Paused — fix password`) instead of retrying every few seconds, so the activity list is no longer flooded with 401/429 entries. Saving a correct password resumes sync.
 
@@ -178,9 +216,14 @@ Signing also accepts `NODRIVE_TIMESTAMP_URL` and requires `signtool.exe` plus a 
 - Sync state: `%LOCALAPPDATA%\NoDrive\profiles\<profile>\sync-state.json`
 - Password: Windows Credential Manager, service `NoDrive`, account `sync-password`
 
+On Linux replace `%LOCALAPPDATA%` with `~/.local/share`; the saved password is
+the `password` file in that directory instead of a keyring entry.
+
 ## Limits
 
 - Portable directory presence is synchronized; ACL, owner, alternate streams, and platform-specific attributes are not.
 - Upload/download can resume, but there is no content-level delta sync.
-- Conflict copies require manual review.
+- Conflicts are resolved from the Conflicts page: **Keep mine** makes the preserved local copy the
+  current file and uploads it, **Discard my copy** removes only the preserved copy after a second
+  confirming click. Unresolved conflicts remain on disk as separate copies.
 - Server version restore and trash restore are performed through the web UI; the client has no trash browser.

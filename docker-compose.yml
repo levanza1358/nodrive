@@ -9,3 +9,18 @@ services:
     volumes:
       - ./data:/app/data
       - ./state:/app/state
+    environment:
+      NODRIVE_PUBLIC_URL: ${NODRIVE_PUBLIC_URL:-}
+      COLLABORA_URL: ${COLLABORA_URL:-}
+
+  collabora:
+    image: collabora/code:latest
+    profiles: [office]
+    container_name: nodrive-collabora
+    restart: unless-stopped
+    environment:
+      domain: ${COLLABORA_WOPI_DOMAIN:-drive\\.example\\.com}
+      server_name: ${COLLABORA_SERVER_NAME:-office.example.com}
+      extra_params: --o:ssl.enable=false --o:ssl.termination=true --o:net.proto=IPv4 --o:net.frame_ancestors=${NODRIVE_PUBLIC_URL:-https://drive.example.com}
+    ports:
+      - "127.0.0.1:9980:9980"

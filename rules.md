@@ -5,6 +5,12 @@ Aturan pengembangan, coding style, dan best practice untuk project **NoDrive**. 
 ---
 
 ## **1. Coding Style**
+
+Untuk setiap perubahan atau review kode, ikuti `.agents/skills/senior-programmer/SKILL.md`:
+reproduksi masalah, pilih perubahan terkecil yang aman, pertahankan kontrak dan data, tambahkan tes
+regresi, lalu laporkan hanya verifikasi yang benar-benar dijalankan. Untuk UI, ikuti juga
+`.agents/skills/anti-slop-ui-design/SKILL.md`; jangan menyalin aturan skill ke dokumen ini.
+
 ### **1.1. General**
 - **Indentasi**: Gunakan **4 spasi** (tidak boleh tab).
 - **Line Length**: Maksimal **100 karakter** per baris.

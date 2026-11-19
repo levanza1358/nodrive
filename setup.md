@@ -18,8 +18,7 @@ deployment are not required.
 `NODRIVE_PASSWORD` must be a unique, long, random secret. New password state uses
 PBKDF2-HMAC-SHA-256 with a random salt; legacy SHA-256 password state remains valid
 until the password is changed. Do not put the real value in source control, a unit
-file, an image, or shell history. For systemd,
-create `/etc/nodrive/nodrive.env` as root:
+file, an image, or shell history. For systemd, create `/etc/nodrive/nodrive.env` as root:
 
 ```bash
 sudo install -d -m 0750 -o root -g nodrive /etc/nodrive
@@ -89,6 +88,25 @@ curl --fail http://127.0.0.1:1325/api/config
 The supplied unit binds to loopback and uses systemd hardening. Logs are in the
 journal: `journalctl -u nodrive`.
 
+## Optional Office editing (Docker Compose)
+
+Office editing uses Collabora Online with WOPI. Configure `NODRIVE_PUBLIC_URL`
+(the HTTPS NoDrive origin), `COLLABORA_URL` (the HTTPS editor origin),
+`COLLABORA_WOPI_DOMAIN` and `COLLABORA_SERVER_NAME` in `.env`. Use the supplied
+Nginx example with a separate `office.example.com` TLS virtual host and allow
+WebSocket upgrades. Start NoDrive and Collabora with:
+
+```bash
+docker compose --profile office up -d --build
+```
+
+Both services are bound to loopback; only expose them through HTTPS reverse proxy.
+Do not enable this feature over plain HTTP or publish port 9980. Collabora's WOPI
+allowlist must match the NoDrive host exactly. Editing sessions expire after 24
+hours; the editor refreshes locks while open. NoDrive records saves
+through its versioned file mutation path. The current integration is single-user
+and does not support rename from inside Collabora.
+
 ## Nginx and HTTPS
 
 1. Point the DNS name at the server.
@@ -119,37 +137,62 @@ contains retained file bytes. Protect it like user data and a credential. Store
 archives encrypted, off-host, and with access limited to the operator. The scripts refuse overwrite and refuse output inside
 the source tree.
 
+Encryption is built into the scripts. Pick one mode and set it for the command only, never in a
+committed file:
+
+```bash
+# Asymmetric: encrypt to a key you keep offline. Only the public key is needed here.
+export NODRIVE_BACKUP_RECIPIENT='backup@example.com'   # key id, fingerprint, or uid
+
+# Symmetric: gpg reads the passphrase from a private file, never from the command line.
+install -m 600 /dev/null ~/.nodrive-backup-pass      # then write the passphrase into it
+export NODRIVE_BACKUP_PASSPHRASE_FILE=~/.nodrive-backup-pass
+```
+
+An encrypted output name must end in `.gpg`. Copy the `.sha256` sidecar next to the archive; the
+restore script refuses to run when it does not match.
+
 For consistency, stop writers first:
 
 ```bash
 sudo systemctl stop nodrive
-./deploy/backup.sh /secure/off-host/nodrive-$(date +%Y%m%dT%H%M%S).tar.gz \
+NODRIVE_BACKUP_RECIPIENT=backup@example.com \
+  ./deploy/backup.sh /secure/off-host/nodrive-$(date +%Y%m%dT%H%M%S).tar.gz.gpg \
   /var/lib/nodrive/data /var/lib/nodrive/state
 sudo systemctl start nodrive
 ```
 
-PowerShell equivalent:
+PowerShell equivalent (Gpg4win's `gpg` must be on `PATH`):
 
 ```powershell
 Stop-Process -Name nodrive-server
-.\deploy\backup.ps1 -Output D:\Backups\nodrive.zip -DataDir D:\NoDrive\data -StateDir D:\NoDrive\state
+.\deploy\backup.ps1 -Output D:\Backups\nodrive.gpg -DataDir D:\NoDrive\data `
+  -StateDir D:\NoDrive\state -Recipient backup@example.com
 ```
 
+Unencrypted output still works (`backup.sh` without the variables, or `-AllowUnencrypted` in
+PowerShell), but the script warns and this is only acceptable for a copy that is encrypted
+immediately afterwards.
+
 Test restoration regularly on a separate host/path. Restore scripts accept only
-an absent or empty destination and check archive paths before extraction:
+an absent or empty destination, check archive paths before extraction, and decrypt `.gpg` input:
 
 ```bash
 sudo systemctl stop nodrive
-./deploy/restore.sh /secure/off-host/nodrive.tar.gz /var/lib/nodrive/data /var/lib/nodrive/state
+NODRIVE_BACKUP_RECIPIENT=backup@example.com \
+  ./deploy/restore.sh /secure/off-host/nodrive.tar.gz.gpg /var/lib/nodrive/data /var/lib/nodrive/state
 sudo chown -R nodrive:nodrive /var/lib/nodrive
 sudo chmod -R u=rwX,go= /var/lib/nodrive
 sudo systemctl start nodrive
 ```
 
 ```powershell
-.\deploy\restore.ps1 -Archive D:\Backups\nodrive.zip -DataDir D:\NoDrive\restored
+.\deploy\restore.ps1 -Archive D:\Backups\nodrive.gpg -DataDir D:\NoDrive\restored
 ```
 
+A symmetric backup needs the passphrase file at restore time (`-PassphraseFile` or
+`NODRIVE_BACKUP_PASSPHRASE_FILE`); an asymmetric one needs the private key, which is why it must not
+live on the server you are backing up.
+
 Before replacing a live installation, retain the old directory until login,
-listing, download, and upload have been verified. The shell script emits a
-SHA-256 sidecar when `sha256sum` is available; PowerShell always emits one.
+listing, download, and upload have been verified. Both scripts emit a SHA-256 sidecar.

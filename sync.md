@@ -16,6 +16,23 @@ Every folder holding a live file has a directory entry with its own version. Wri
 parents, and startup backfills any folder that predates that behavior, so conditional folder delete
 always has a version to match against.
 
+## Safety invariants
+
+- Treat the persisted baseline as the only evidence that a local path was previously synchronized. A missing baseline is not proof that a local file is safe to delete or overwrite.
+- Apply server deletes only when the matching baseline/version proves the local object is the synchronized copy. If local content changed since that baseline, preserve it as a conflict instead of deleting it.
+- Send mutations with the observed server precondition (`If-Match`/`If-None-Match`). A stale precondition is a conflict signal; refresh state and preserve both contents rather than retrying an unconditional write.
+- Persist baseline and change cursor only after all changes represented by that state are applied and durable locally. The incremental cycle advances the cursor to each change's own `change_id` as that change is applied, so a crash replays at most the change in flight instead of the whole batch. On partial failure, retain the prior cursor so the next cycle can replay idempotently.
+- Recheck or safely stage local data around transfers so an edit during upload/download is not mistaken for the bytes that were committed. Never replace a newer local edit with a stale transfer result.
+- Adopt a remote change without a transfer when the local file already holds exactly the announced hash; the server echoes an upload change back for bytes the client just sent, and downloading them again would rewrite identical content every cycle.
+- Never advance the cursor over changes that were not applied. The server caps its change log, so a
+  cursor older than the retained window, or ahead of the server's current id after a backup restore,
+  makes `/api/v1/changes` answer `truncated: true`; the client then discards nothing locally and
+  rebuilds from a full manifest instead of treating the partial list as complete.
+- A stale precondition while downloading one file is not a cycle failure. The client skips that path
+  and lets the next cycle pick up the newer version, so one raced file cannot stall every other
+  transfer.
+- Filtering is symmetric: excluded paths are outside the sync set and must not be transferred, removed, or used to infer deletion of included paths.
+
 ## Desktop cycle
 
 1. Load the local baseline and server cursor for the server/folder profile.
@@ -24,7 +41,12 @@ always has a version to match against.
 4. Compare local, remote, and baseline states.
 5. Upload, download, or delete using conditional requests and ETags.
 6. Preserve simultaneous edits as conflict copies instead of silently overwriting one side.
-7. Persist the new baseline and cursor only after successful reconciliation.
+7. Persist the new baseline, cursor, and a checkpoint (`{at, change_id, full}` in
+   `sync-state.json`) only after successful reconciliation. The checkpoint is what the desktop shows
+   as "Synced to change N", so catching up is a verifiable position rather than a vague timestamp.
+
+Reconcile picks a full pass when the cursor is empty, the last full pass is unknown, or the last
+full pass is 30 minutes old; otherwise it asks for changes after the saved cursor.
 
 The client retries on later polling cycles after transient failures. Filesystem metadata is not synchronized.
 
@@ -68,6 +90,12 @@ Changing filters can leave previously synchronized files on either side; NoDrive
 
 - Sync interval `0`: continuous polling using the normal short loop.
 - Positive interval: run a cycle at that many minutes while sync is resumed.
+- Local edits do not wait for the interval: a folder watcher debounces the burst a save produces
+  (1.5 s of quiet) and wakes the worker immediately. The interval still governs server-side checks,
+  so remote changes appear within one interval at most.
+- The watcher ignores the client's own temporary files (`.nodrive-*`, `*.nodrive-part`) and every
+  path filtered by include roots or exclusion patterns, and it drops events produced while a cycle
+  is running so its own downloads cannot trigger a redundant follow-up cycle.
 - Pausing stops automatic cycles until resumed.
 - Bandwidth `0`: unlimited.
 - Positive bandwidth: aggregate KiB/s limit shared by all uploads and downloads in a sync cycle.
@@ -166,7 +194,31 @@ that conflicting content survives.
 
 ## Conflict behavior
 
-Conditional mutation protects against stale writes. If both local and server content changed since the baseline, the client records a conflict and keeps an additional conflict copy for manual review. Version history on the server provides another recovery path for overwritten or deleted file content.
+Conditional mutation protects against stale writes. If both local and server content changed since the baseline, the client records a conflict and preserves the local bytes under a unique name, `{stem} (conflict {machine} {YYYYmmdd-HHMMSS}[-n]){ext}`, next to the file. The server version then becomes the current file, so neither side loses content.
+
+The desktop Conflicts page lists each preserved copy with its full relative path and offers two
+explicit choices:
+
+- **Keep mine** moves the preserved copy over the current file and queues it for upload, making the
+  local edit win.
+- **Discard my copy** deletes only the preserved copy and leaves the server version in place. It
+  requires a second click, because it destroys the only local copy of that edit.
+
+Resolution touches exactly the two recorded paths and refuses unknown actions or paths that escape
+the sync folder. Version history on the server provides another recovery path for overwritten or
+deleted file content.
+
+`machine` is the sanitized computer name (`COMPUTERNAME`, falling back to `HOSTNAME`, then `device`),
+so five clients in one shared folder produce distinguishable conflict copies.
+
+## History survives restart
+
+The activity feed, failed rows, conflict rows, and last sync time are written to
+`profiles/<hash>/history.json` next to `sync-state.json`, capped at the same 200 entries. Reopening
+the desktop app shows what happened while it was closed instead of an empty feed. The file is written
+best-effort and atomically; a read-only profile directory never fails a sync cycle. Saving new
+settings switches the profile, so the feed reloads for the new server/folder binding instead of
+showing the previous one's transfers.
 
 ## Operational limits
 
@@ -174,5 +226,9 @@ Conditional mutation protects against stale writes. If both local and server con
 - Transfers run on the blocking background sync worker, never the UI thread.
 - Empty directories are represented durably and synchronized.
 - Portable directory presence is synchronized; ACL, owner, alternate streams, and platform-specific attributes are not.
-- The incremental cycle hashes only files that are new or have no remote version; an in-place edit that keeps the same byte length is picked up by the next full reconcile, which runs on schedule and at startup.
-- A server backup remains required. Recycle bin and version history are not substitutes for off-host backup.
+- The folder watcher relies on OS notifications; if a platform drops events, the scheduled or
+  continuous cycle still detects the change because every included file is hashed each cycle.
+- Every incremental cycle hashes each included local file to compare against its baseline, and the full reconcile on schedule/startup hashes the whole tree; there is no mtime shortcut, so an in-place edit that keeps the same byte length is still detected on the next cycle.
+- A server backup remains required. `deploy/backup.sh` and `deploy/backup.ps1` encrypt with gpg
+  (recipient key or passphrase file) and write a sha256 sidecar that restore verifies before
+  decrypting. Recycle bin and version history are not substitutes for off-host backup.

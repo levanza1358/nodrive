@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -29,12 +30,21 @@ import (
 const tokenLifetime = 24 * time.Hour
 const passwordIterations = 100000
 
+// buildVersion is overridable with -ldflags "-X main.buildVersion=…" so a deploy can stamp the
+// release it actually built; the default keeps a plain `go build` usable.
+var buildVersion = "0.1.0"
+
 // 0 means no upload size limit. MAX_UPLOAD_BYTES can set a positive cap.
 const defaultMaxUpload int64 = 0
 const defaultLoginLimit = 5
 
 const sharePasswordLimit = 10
 const trashRetention = 30 * 24 * time.Hour
+
+// defaultMaxVersionsPerFile bounds version history per path so heavy editing cannot fill the
+// server disk. Oldest entries and their blobs are dropped first; MAX_VERSIONS_PER_FILE (0 means
+// unlimited) overrides it.
+const defaultMaxVersionsPerFile = 100
 
 type change struct {
 	ID          string    `json:"change_id"`
@@ -99,6 +109,11 @@ type server struct {
 	password                 []byte
 	meta                     metadata
 	maxUpload                int64
+	maxVersions              int
+	collaboraURL             string
+	officeMu                 sync.Mutex
+	officeTokens             map[string]officeGrant
+	officeLocks              map[string]officeLock
 	mu                       sync.Mutex
 	uploadMu                 sync.Mutex
 	loginMu                  sync.Mutex
@@ -124,6 +139,18 @@ type rateState struct {
 type shareState struct {
 	Count int
 	Until time.Time
+}
+
+type officeGrant struct {
+	Path      string
+	Version   string
+	Token     string
+	ExpiresAt time.Time
+}
+
+type officeLock struct {
+	ID        string
+	ExpiresAt time.Time
 }
 
 func main() {
@@ -178,7 +205,12 @@ func newServerWithState(root, state string) (*server, error) {
 	if err := os.MkdirAll(state, 0700); err != nil {
 		return nil, err
 	}
-	s := &server{root: root, stateDir: state, metaPath: filepath.Join(state, "state.json"), maxUpload: defaultMaxUpload, loginFails: map[string]rateState{}, loginLimit: defaultLoginLimit, shareFails: map[string]shareState{}}
+	s := &server{root: root, stateDir: state, metaPath: filepath.Join(state, "state.json"), maxUpload: defaultMaxUpload, maxVersions: defaultMaxVersionsPerFile, collaboraURL: strings.TrimRight(strings.TrimSpace(os.Getenv("COLLABORA_URL")), "/"), officeTokens: map[string]officeGrant{}, officeLocks: map[string]officeLock{}, loginFails: map[string]rateState{}, loginLimit: defaultLoginLimit, shareFails: map[string]shareState{}}
+	if v := os.Getenv("MAX_VERSIONS_PER_FILE"); v != "" {
+		if n, e := strconv.Atoi(v); e == nil && n >= 0 {
+			s.maxVersions = n
+		}
+	}
 	if v := os.Getenv("LOGIN_RATE_LIMIT"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n >= 0 {
 			s.loginLimit = n
@@ -365,6 +397,9 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/api/v1/manifest", s.auth(s.manifest))
 	m.HandleFunc("/api/v1/changes", s.auth(s.changesV1))
 	m.HandleFunc("/api/v1/files/", s.auth(s.v1File))
+	m.HandleFunc("/api/office/open", s.auth(s.officeOpen))
+	m.HandleFunc("/wopi/files/", s.wopiFile)
+	m.HandleFunc("/wopi/files", s.wopiFile)
 	m.HandleFunc("/api/v1/uploads", s.auth(s.resumableUpload))
 	m.HandleFunc("/api/v1/uploads/", s.auth(s.resumableUpload))
 	m.HandleFunc("/api/v1/rename", s.auth(s.v1Rename))
@@ -384,10 +419,63 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/api/public/share/", s.publicShare)
 	m.HandleFunc("/api/sync/changes", s.auth(s.changes))
 	m.HandleFunc("/api/config", s.config)
-	if _, e := os.Stat(filepath.Join(getenv("WEB_DIR", "../web"), "index.html")); e == nil {
-		m.Handle("/", http.FileServer(http.Dir(getenv("WEB_DIR", "../web"))))
+	web := getenv("WEB_DIR", "../web")
+	if _, e := os.Stat(filepath.Join(web, "index.html")); e == nil {
+		m.Handle("/", noStaleStatic(webUI(web)))
 	}
 	return s.headers(s.cors(m))
+}
+
+// webUI serves the static client and rewrites the asset query strings in index.html with a hash of
+// each file's content. The filenames themselves carry no hash, so an edge cache could otherwise hold
+// an old app.js for hours and pair it with a freshly deployed page. With a content hash in the URL,
+// an upgrade changes the URL and the cached copy is simply never requested again.
+func webUI(dir string) http.Handler {
+	files := http.FileServer(http.Dir(dir))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		clean := path.Clean("/" + r.URL.Path)
+		if clean != "/" && clean != "/index.html" {
+			files.ServeHTTP(w, r)
+			return
+		}
+		page, err := os.ReadFile(filepath.Join(dir, "index.html"))
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(withAssetVersions(string(page), dir)))
+	})
+}
+
+// withAssetVersions appends "?v=<content hash>" to the local script and stylesheet references.
+// Missing files keep their plain reference rather than breaking the page.
+func withAssetVersions(page, dir string) string {
+	for _, asset := range []string{"/app.js", "/styles.css"} {
+		tag := `"` + asset + `"`
+		if !strings.Contains(page, tag) {
+			continue
+		}
+		file := filepath.Join(dir, strings.TrimPrefix(asset, "/"))
+		content, err := os.ReadFile(file)
+		if err != nil {
+			continue
+		}
+		version := fmt.Sprintf("%x", sha256.Sum256(content))[:12]
+		page = strings.ReplaceAll(page, tag, `"`+asset+"?v="+version+`"`)
+	}
+	return page
+}
+
+// noStaleStatic keeps a browser or CDN from serving an old web UI after an upgrade. The client
+// files carry no content hash in their names, so a shared cache that keeps app.js for hours would
+// pair a fresh index.html with stale JavaScript. Page and script/style responses are revalidated
+// instead, which still costs only a 304 when nothing changed.
+func noStaleStatic(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-cache")
+		next.ServeHTTP(w, r)
+	})
 }
 
 // headers sets baseline browser protections on every response.
@@ -396,7 +484,15 @@ func (s *server) headers(next http.Handler) http.Handler {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		frameSrc := "'self' blob:"
+		formAction := "'self'"
+		if validHTTPSOrigin(s.collaboraURL) {
+			u, _ := url.Parse(s.collaboraURL)
+			origin := u.Scheme + "://" + u.Host
+			frameSrc += " " + origin
+			formAction += " " + origin
+		}
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src "+frameSrc+"; form-action "+formAction+"; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
@@ -418,7 +514,7 @@ func (s *server) health(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 405, "method_not_allowed", "GET required")
 		return
 	}
-	writeJSON(w, 200, map[string]string{"status": "ok"})
+	writeJSON(w, 200, map[string]string{"status": "ok", "version": buildVersion})
 }
 func (s *server) config(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
@@ -428,6 +524,7 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"auth_enabled":     !strings.EqualFold(os.Getenv("AUTH_ENABLED"), "false"),
 		"max_upload_bytes": s.maxUpload,
+		"version":          buildVersion,
 		"capabilities": map[string]any{
 			"sync_protocol":         "v1",
 			"manifest_tombstones":   true,
@@ -440,6 +537,7 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 			"batch_delete":          true,
 			"resumable_upload":      true,
 			"security_settings":     true,
+			"office_editor":         validHTTPSOrigin(s.collaboraURL) && validHTTPSOrigin(strings.TrimSpace(os.Getenv("NODRIVE_PUBLIC_URL"))),
 		},
 	})
 }
@@ -1215,8 +1313,26 @@ func (s *server) changesV1(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	current := s.meta.NextID
+	// The change log is capped, so a client that has been away can ask for a cursor older than the
+	// oldest retained change. Answering with an empty list would let it advance its cursor past
+	// changes it never saw, silently losing them; report the gap instead so the client rebuilds
+	// from a full manifest.
+	oldest := current
+	if len(s.meta.Changes) > 0 {
+		oldest, _ = strconv.ParseInt(s.meta.Changes[0].ID, 10, 64)
+	}
+	truncated := after < oldest && after < current
+	if len(s.meta.Changes) == 0 {
+		truncated = after < current
+	}
+	// A cursor ahead of the current id means this server no longer holds the history that cursor
+	// came from, typically after restoring an older backup. It cannot replay the gap, so ask the
+	// client for a full rebuild instead of confirming a position it never reached.
+	if after > current {
+		truncated = true
+	}
 	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"changes": out, "change_id": strconv.FormatInt(current, 10)})
+	writeJSON(w, 200, map[string]any{"changes": out, "change_id": strconv.FormatInt(current, 10), "oldest_change_id": strconv.FormatInt(oldest, 10), "truncated": truncated})
 }
 
 func (s *server) v1File(w http.ResponseWriter, r *http.Request) {
@@ -2272,7 +2388,25 @@ func (s *server) archiveUnlocked(path, source string, st fileState) error {
 		}
 	}
 	s.meta.Versions[path] = append(s.meta.Versions[path], versionEntry{Version: st.Version, Hash: st.Hash, Size: st.Size, Blob: blob, CreatedAt: time.Now().UTC()})
+	s.pruneVersionsUnlocked(path)
 	return nil
+}
+
+// pruneVersionsUnlocked drops the oldest retained versions beyond the configured cap, including
+// their blobs. A file with unlimited history would otherwise grow without bound.
+func (s *server) pruneVersionsUnlocked(path string) {
+	if s.maxVersions <= 0 {
+		return
+	}
+	entries := s.meta.Versions[path]
+	if len(entries) <= s.maxVersions {
+		return
+	}
+	drop := len(entries) - s.maxVersions
+	for _, entry := range entries[:drop] {
+		os.Remove(filepath.Join(s.stateDir, "versions", entry.Blob))
+	}
+	s.meta.Versions[path] = append([]versionEntry(nil), entries[drop:]...)
 }
 
 func (s *server) restoreVersionUnlocked(path, version string) (fileState, error) {
@@ -2670,11 +2804,19 @@ func (s *server) recycle(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
 		items := []recycleEntry{}
 		for path, st := range s.meta.Files {
+			size := st.Size
+			if size == 0 {
+				// A delete replaces the state with a tombstone that no longer carries the size.
+				// Report the archived version's size so the recycle bin can still show it.
+				if vs := s.meta.Versions[path]; len(vs) > 0 {
+					size = vs[len(vs)-1].Size
+				}
+			}
 			if st.Deleted && st.Recycled && st.Explicit {
-				items = append(items, recycleEntry{Path: path, Version: st.Version, Size: st.Size, ModifiedAt: st.ModifiedAt})
+				items = append(items, recycleEntry{Path: path, Version: st.Version, Size: size, ModifiedAt: st.ModifiedAt})
 			} else if st.Deleted && st.Recycled && len(s.meta.Versions[path]) > 0 && !s.hasRecycledAncestor(path) && s.deletedParent(path) == "" {
 				// Deleted via a syncing client: restorable, so surface it in the bin too.
-				items = append(items, recycleEntry{Path: path, Version: st.Version, Size: st.Size, ModifiedAt: st.ModifiedAt})
+				items = append(items, recycleEntry{Path: path, Version: st.Version, Size: size, ModifiedAt: st.ModifiedAt})
 			}
 		}
 		for path, dir := range s.meta.Directories {
@@ -2805,14 +2947,34 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.mu.Lock()
-	files := map[string]fileState{}
-	for path, st := range s.meta.Files {
-		if !st.Deleted && strings.Contains(strings.ToLower(path), q) {
-			files[path] = st
+	out := []map[string]any{}
+	for p, st := range s.meta.Files {
+		if !st.Deleted && strings.Contains(strings.ToLower(p), q) {
+			out = append(out, map[string]any{
+				"name":         path.Base(p),
+				"path":         p,
+				"is_directory": false,
+				"version":      st.Version,
+				"hash":         st.Hash,
+				"size":         st.Size,
+				"modified_at":  st.ModifiedAt,
+			})
+		}
+	}
+	for p, st := range s.meta.Directories {
+		if !st.Deleted && strings.Contains(strings.ToLower(p), q) {
+			out = append(out, map[string]any{
+				"name":         path.Base(p),
+				"path":         p,
+				"is_directory": true,
+				"version":      st.Version,
+				"modified_at":  st.ModifiedAt,
+			})
 		}
 	}
 	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"files": files})
+	sort.Slice(out, func(i, j int) bool { return out[i]["path"].(string) < out[j]["path"].(string) })
+	writeJSON(w, 200, map[string]any{"files": out})
 }
 
 func (s *server) storageStats(w http.ResponseWriter, r *http.Request) {
@@ -2977,6 +3139,9 @@ func (s *server) publicShare(w http.ResponseWriter, r *http.Request) {
 	sh, ok := s.meta.Shares[token]
 	st := s.meta.Files[sh.Path]
 	password := r.Header.Get("X-Share-Password")
+	if password == "" {
+		password = r.URL.Query().Get("password")
+	}
 	validPassword := sh.PasswordHash == "" || validSharePassword(password, sh)
 	if rs := s.shareFails[token]; sh.PasswordHash != "" && time.Now().Before(rs.Until) {
 		s.mu.Unlock()

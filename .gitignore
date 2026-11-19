@@ -7,6 +7,7 @@ state/
 # Rust / Tauri
 desktop-tauri/src-tauri/target/
 desktop-tauri/node_modules/
+.build-cache/
 
 # Go
 server/nodrive.exe
@@ -14,6 +15,9 @@ server/*.test
 
 # Node
 web/node_modules/
+
+# Local agent editor state
+.zcode/
 
 # Temp probes
 scripts/zz_*

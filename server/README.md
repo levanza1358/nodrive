@@ -6,8 +6,12 @@ sync protocol.
 ## Run and configuration
 
 ```sh
-NODRIVE_PASSWORD=change-me go run .
+NODRIVE_PASSWORD="$(openssl rand -base64 32)" go run .
 ```
+
+`NODRIVE_PASSWORD` is only read for a fresh state that has no
+`STATE_DIR/password`. Existing `STATE_DIR/password` always takes precedence;
+changing the environment variable does not rotate an existing password.
 
 * `LISTEN_ADDR` defaults to `localhost:1325`.
 * `DATA_DIR` defaults to `./data` and contains **only logical user files**.
@@ -22,6 +26,9 @@ NODRIVE_PASSWORD=change-me go run .
 * `MAX_UPLOAD_BYTES` defaults to `0`, meaning uploads have no size limit. Set a
   positive byte count to impose a cap; larger uploads are then rejected with
   `413` and are never stored as truncated files.
+* `MAX_VERSIONS_PER_FILE` defaults to `100` retained versions per path. The oldest
+  versions and their blobs are dropped first, so heavy editing cannot fill the
+  state disk. `0` keeps unlimited history.
 * `AUTH_ENABLED=false` disables bearer authentication (local testing only).
 * `LOGIN_RATE_LIMIT` defaults to `5` failed logins before a one-minute block.
   Loopback clients are always exempt. `0` disables the block completely. A value
@@ -84,7 +91,7 @@ All endpoints below except public share download require a bearer token:
   list, restore, and permanently remove recycled files.
 * `GET /api/versions?path=...` and `POST /api/versions` list and restore retained
   file versions. Version blobs are stored under `STATE_DIR/versions`.
-* `GET /api/files/search?q=...` searches live paths case-insensitively.
+* `GET /api/files/search?q=...` searches live files and folders case-insensitively.
 * `GET /api/storage/stats` reports live, recycled, and version storage usage.
 * `POST /api/files/batch-delete` validates and deletes multiple paths atomically,
   rolling files and state back if staging or persistence fails.
