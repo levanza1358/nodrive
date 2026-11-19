@@ -1,0 +1,67 @@
+name: Windows client
+
+# Builds the Tauri desktop client on a real Windows runner, which is the only place the MSVC
+# toolchain, WebView2 and NSIS are available. Push a tag (v*) to also attach the installers to a
+# draft release; a manual run keeps them as downloadable artifacts only.
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: desktop-tauri
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: desktop-tauri/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: desktop-tauri/src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build installers
+        run: npm run tauri -- build
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $release = "src-tauri/target/release"
+          $out = "..\dist"
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item "$release/nodrive.exe" "$out/NoDrive.exe" -Force
+          Get-ChildItem "$release/bundle" -Recurse -Include *.msi, *-setup.exe |
+            ForEach-Object { Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
+          Get-ChildItem $out -File | Format-Table Name, Length, LastWriteTime
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NoDrive-windows
+          path: |
+            dist/NoDrive.exe
+            dist/*-setup.exe
+            dist/*.msi
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            dist/NoDrive.exe
+            dist/*-setup.exe
+            dist/*.msi
