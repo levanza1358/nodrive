@@ -210,6 +210,7 @@ curl -s --max-time 15 http://localhost:1325/api/config
 |---|---|---|
 | Windows | `scripts\build-client.ps1` | `dist\NoDrive.exe`, `dist\NoDrive_0.1.0_x64-setup.exe`, `dist\NoDrive_0.1.0_x64_en-US.msi` |
 | Linux | `./scripts/build-client-linux.sh` | `dist/nodrive`, `dist/NoDrive_0.1.0_amd64.deb`, `dist/NoDrive-0.1.0-1.x86_64.rpm` |
+| Tanpa host Windows | `gh workflow run windows-client.yml`, lalu `gh run download <id> -n NoDrive-windows` | trio yang sama di `dist/windows-artifact/` |
 
 Keduanya menulis ke **satu lokasi tetap: `dist/`** di root repository, membersihkan hasil lama, dan
 `dist/` di-ignore oleh Git. Skrip Linux hanya membangun `deb,rpm` karena AppImage butuh FUSE dan

@@ -64,7 +64,12 @@ monotonically increasing integer.
   path. Deleted entries are included with `"deleted": true` and their tombstone
   version.
 * `GET /api/v1/changes?after=ID` returns changes ordered after the supplied ID,
-  including durable delete tombstones.
+  including durable delete tombstones. The body carries `change_id` (the cursor
+  to store), `oldest_change_id`, and `truncated`. `truncated` is `true` when
+  `after` predates the retained log, when the log is empty and `after` is behind
+  the current id, or when `after` is ahead of the current id (a server restored
+  from an older backup). Clients then rebuild from the manifest instead of
+  advancing a cursor over changes they never saw.
 * `PUT /api/v1/files/{path}` accepts raw request content and requires a
   precondition. Use `If-None-Match: *` only for a never-existing path, or
   `If-Match: "VERSION"` to replace a known live version or recreate from a
@@ -118,6 +123,14 @@ versioned state and change log:
 
 The config response retains its legacy fields and advertises v1 support under
 `capabilities`, including manifest tombstones and conditional mutations.
+
+## Static web client
+
+When `WEB_DIR/index.html` exists, the server serves that directory at `/`. It
+rewrites the `app.js` and `styles.css` references in `index.html` to
+`?v=<sha256[:12]>` of the file content, so a cached or CDN copy of the page can
+never pair a new page with old JavaScript. All static responses also send
+`Cache-Control: no-cache`, which forces revalidation instead of a stale hit.
 
 Every endpoint enforces its documented HTTP method. Run tests with:
 

@@ -42,11 +42,36 @@ npm run tauri dev
 
 Masukkan URL `http://localhost:1325`, folder sync, dan password yang sama.
 
+## Installer Windows
+
+Build lokal di Windows (butuh MSVC, WebView2, NSIS):
+
+```powershell
+.\scripts\build-client.ps1
+```
+
+Tanpa mesin Windows, jalankan workflow **Windows client** di GitHub Actions
+(`.github/workflows/windows-client.yml`): tab Actions → *Windows client* → *Run
+workflow*, atau push tag `v*` untuk sekaligus melampirkan installer ke draft
+release. Hasilnya diunduh dari artifact `NoDrive-windows`:
+
+| File | Isi |
+| --- | --- |
+| `NoDrive.exe` | Portable, tanpa instalasi |
+| `NoDrive_0.1.0_x64-setup.exe` | Installer NSIS (per-user) |
+| `NoDrive_0.1.0_x64_en-US.msi` | Installer MSI |
+
+Installer dari CI belum ditandatangani. Untuk menghilangkan peringatan SmartScreen,
+tandatangani hasil build dengan sertifikat code-signing: setel
+`NODRIVE_SIGN_CERT_SHA1` lalu jalankan `npm run sign:windows` di
+`desktop-tauri` (lihat [`desktop-tauri/README.md`](desktop-tauri/README.md)).
+
 ## Konfigurasi dan keamanan
 
 Konfigurasi server yang didukung: `LISTEN_ADDR` (default `localhost:1325`),
 `DATA_DIR`, `STATE_DIR`, `WEB_DIR`, `NODRIVE_PASSWORD`, `MAX_UPLOAD_BYTES`,
-`MAX_VERSIONS_PER_FILE`, dan `LOGIN_RATE_LIMIT`.
+`MAX_VERSIONS_PER_FILE`, `LOGIN_RATE_LIMIT`, serta `NODRIVE_PUBLIC_URL` dan
+`COLLABORA_URL` untuk Office editing opsional.
 Secara default tidak ada batas ukuran upload; setel `MAX_UPLOAD_BYTES` ke nilai
 positif bila ingin membatasi, dan `0` berarti tanpa batas. Riwayat versi dibatasi
 `MAX_VERSIONS_PER_FILE` (default `100` per path) agar disk state tidak penuh;
@@ -77,8 +102,8 @@ Contoh tersedia di `deploy/nginx.conf.example`. Image memiliki healthcheck lokal
 - Restore ke direktori kosong: `deploy/restore.sh` dan `deploy/restore.ps1`
 
 Hentikan server sebelum backup/restore dan simpan arsip secara terenkripsi serta
-off-host. Instruksi instalasi, HTTPS Nginx, ownership, dan verifikasi restore ada
-di [`setup.md`](setup.md).
+off-host. Instruksi instalasi, upgrade binary/state di server live, HTTPS Nginx,
+ownership, dan verifikasi restore ada di [`setup.md`](setup.md).
 
 ## Komponen
 

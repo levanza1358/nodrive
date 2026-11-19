@@ -87,6 +87,13 @@ All shipped artifacts land in one fixed location, `dist/` at the repository root
 The script stops running clients first, rebuilds, and clears `dist/` so it only
 ever contains the current build. `dist/` is Git-ignored.
 
+Without a Windows machine, run the **Windows client** workflow
+(`.github/workflows/windows-client.yml`) from the Actions tab or push a `v*` tag.
+It builds on `windows-latest` and publishes the same three files as the
+`NoDrive-windows` artifact (a tag run also attaches them to a draft release).
+The workflow does not sign; run `npm run sign:windows` afterwards if you have a
+code-signing certificate.
+
 ## Settings behavior
 
 - Empty include roots synchronize every path.
@@ -214,6 +221,9 @@ Signing also accepts `NODRIVE_TIMESTAMP_URL` and requires `signtool.exe` plus a 
 - Settings: `%LOCALAPPDATA%\NoDrive\settings.json`
 - Log: `%LOCALAPPDATA%\NoDrive\nodrive.log`
 - Sync state: `%LOCALAPPDATA%\NoDrive\profiles\<profile>\sync-state.json`
+  (baseline per path, cursor, and the `checkpoint` shown as `Synced to change N · <time>`)
+- Activity history: `%LOCALAPPDATA%\NoDrive\profiles\<profile>\history.json`
+  (activity, failed, and conflict rows plus the last sync time; rewritten atomically)
 - Password: Windows Credential Manager, service `NoDrive`, account `sync-password`
 
 On Linux replace `%LOCALAPPDATA%` with `~/.local/share`; the saved password is

@@ -220,6 +220,23 @@ best-effort and atomically; a read-only profile directory never fails a sync cyc
 settings switches the profile, so the feed reloads for the new server/folder binding instead of
 showing the previous one's transfers.
 
+The change cursor lives in `sync-state.json` as a checkpoint `{at, change_id, full}`. The UI renders
+it as `Synced to change N · <time>`, which is the confirmation that the device reached a specific
+point in the server history rather than merely having finished a cycle. A full reconcile and a
+`truncated` rebuild both write a new checkpoint; `reset_client` clears it along with the binding.
+
+## Five-client expectations
+
+Five computers syncing the same tree is the intended deployment, not an edge case:
+
+- Every client keeps its own baseline and cursor; the server does not track per-device cursors.
+- Concurrent edits to one path produce conflict copies named `<name> (conflict <machine> <YYYYMMDD-HHMMSS>)`
+  with the machine name sanitized, so five writers stay distinguishable.
+- A client that was offline long enough for the change log to be truncated rebuilds from the
+  manifest instead of silently skipping the gap.
+- Vector clocks, per-device versioning, and real-time presence are not implemented. Two clients
+  editing the same file at the same moment still end with both contents preserved on disk.
+
 ## Operational limits
 
 - Uploads use durable chunks and downloads resume through HTTP Range; delta sync is not implemented.

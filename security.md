@@ -12,8 +12,13 @@
 - Upload size is unlimited by default so large files sync without a hard ceiling. Set `MAX_UPLOAD_BYTES` to a positive value to impose a cap (`0` means unlimited); oversized requests are rejected with `413` and never stored as truncated files. On an internet-exposed instance a cap is worth setting, since an unlimited body size lets an authenticated client fill the disk.
 - Sync mutations require ETag-style preconditions to reject stale writes.
 - Server state files use restrictive filesystem permissions where supported.
-- Desktop passwords are stored in Windows Credential Manager.
+- Desktop passwords are stored in Windows Credential Manager, or a `0600` file in the app data
+  directory on Linux (no Secret Service daemon is assumed).
 - Desktop rejects plain HTTP except for localhost/loopback.
+- Static responses send `Cache-Control: no-cache` and the page references content-hashed
+  `?v=` asset URLs, so a stale or CDN-cached script cannot be paired with a new page.
+- Office editing (optional) is refused unless both `COLLABORA_URL` and `NODRIVE_PUBLIC_URL` are
+  HTTPS; WOPI tokens are per-file and expire after 24 hours.
 
 The server does not terminate TLS. Bind it to loopback and place remote deployments behind an HTTPS reverse proxy.
 
@@ -50,6 +55,7 @@ Share download counts are persisted before serving content. Interrupted download
 - No general API rate limiter exists beyond failed-login blocking.
 - No multi-user authorization or RBAC exists.
 - Share password hashing is intentionally minimal and should not be treated like account-password storage.
-- Desktop binaries/installers are not automatically code-signed.
+- Desktop binaries/installers are not automatically code-signed. CI builds are unsigned; sign
+  them with `npm run sign:windows` and a `NODRIVE_SIGN_CERT_SHA1` thumbprint before distribution.
 
 Report security issues privately to the project owner and include reproduction steps without real user data or credentials.

@@ -88,6 +88,31 @@ curl --fail http://127.0.0.1:1325/api/config
 The supplied unit binds to loopback and uses systemd hardening. Logs are in the
 journal: `journalctl -u nodrive`.
 
+### Upgrading a live installation
+
+```bash
+# 1. Build and verify locally
+cd server && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/nodrive-server . && cd ..
+sha256sum dist/nodrive-server
+
+# 2. Back up the current binary and state before replacing anything
+sudo cp -a /opt/nodrive/nodrive-server /opt/nodrive/nodrive-server.bak-$(date +%Y%m%d-%H%M)
+sudo systemctl stop nodrive
+sudo cp -a /var/lib/nodrive/state/state.json /var/lib/nodrive/state/state.json.bak-$(date +%Y%m%d-%H%M)
+
+# 3. Install, restart, and verify
+sudo install -m 0755 dist/nodrive-server /opt/nodrive/nodrive-server
+sudo cp -a web/. /opt/nodrive/web/
+sudo systemctl start nodrive
+systemctl is-active nodrive
+curl --fail http://127.0.0.1:1325/api/health
+```
+
+Confirm the uploaded binary matches the local hash (`sha256sum` on the host)
+before starting it. If the service fails to start, restore the `.bak` binary and
+`state.json.bak`, then start again. Never restore a backup over a running
+server.
+
 ## Optional Office editing (Docker Compose)
 
 Office editing uses Collabora Online with WOPI. Configure `NODRIVE_PUBLIC_URL`
@@ -128,6 +153,13 @@ default), and disables proxy request buffering for uploads. If you set
 `MAX_UPLOAD_BYTES`, set `client_max_body_size` to the same value so the proxy and
 the application agree. Permit inbound TCP 80/443 only as needed for Nginx and
 certificate renewal.
+
+The server serves `index.html` with content-hashed `?v=` URLs for `app.js` and
+`styles.css` and marks static responses `Cache-Control: no-cache`. A CDN in
+front (Cloudflare, for example) can still cache `/app.js` under its own TTL, so
+after an upgrade do not be surprised by a short window where the old script is
+served; the next page load requests the new hash. Purge the CDN cache for `/`
+after deploying a new `web/`.
 
 ## Backup and restore
 
