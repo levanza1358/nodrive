@@ -52,6 +52,9 @@ pub struct Activity {
     // saved_as is the relative path of the preserved conflict copy. Empty for other entries.
     #[serde(default)]
     pub saved_as: String,
+    // created is the epoch second the entry was recorded, so finished transfers can age out.
+    #[serde(default)]
+    pub created: i64,
 }
 
 #[derive(Clone, Serialize)]
@@ -411,6 +414,8 @@ pub fn load() -> Runtime {
     if let Some(last) = history.activity.first() {
         history.last_sync = Some(last.time.clone());
     }
+    // Prune after deriving last_sync: the newest row may be exactly the one that expires.
+    prune_activity(&mut history.activity, Utc::now().timestamp());
     Runtime {
         snapshot: Snapshot {
             status: if running { "Syncing" } else { "Paused" }.into(),
@@ -448,6 +453,12 @@ pub fn is_auth_error(message: &str) -> bool {
 
 pub const ACTIVITY_CAP: usize = 200;
 
+// ACTIVITY_TTL is how long a finished row stays in the feed. A sync runs every few minutes, so an
+// unbounded list of ordinary transfers buries the one row that still needs attention. Two things
+// are exempt: a transfer still in flight, and a conflict, which exists only to be resolved by hand.
+// Errors are not exempt on purpose — the status pill and the log keep them, the feed is a ticker.
+pub const ACTIVITY_TTL: i64 = 5 * 60;
+
 fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) -> Activity {
     Activity {
         time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -460,7 +471,23 @@ fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) ->
         transferred: 0,
         total: None,
         saved_as: String::new(),
+        created: Utc::now().timestamp(),
     }
+}
+
+// prune_activity ages rows out of a feed. Conflicts and in-flight transfers never expire. Rows
+// written before `created` existed carry 0; read_history backfills them from the displayed time.
+fn prune_activity(list: &mut Vec<Activity>, now: i64) {
+    list.retain(|x| {
+        x.active || x.category == "Conflict" || x.created == 0 || now - x.created < ACTIVITY_TTL
+    });
+}
+
+fn parse_stamp(time: &str) -> Option<i64> {
+    chrono::NaiveDateTime::parse_from_str(time, "%Y-%m-%d %H:%M:%S")
+        .ok()
+        .and_then(|naive| naive.and_local_timezone(Local).single())
+        .map(|at| at.timestamp())
 }
 
 fn upsert(list: &mut Vec<Activity>, item: Activity, cap: usize) {
@@ -503,7 +530,8 @@ fn load_history(settings: &Settings) -> History {
 // settings points at a different profile, and showing the previous binding's transfers there would
 // be misleading.
 pub fn refresh_history(snapshot: &mut Snapshot) {
-    let history = load_history(&snapshot.settings);
+    let mut history = load_history(&snapshot.settings);
+    prune_activity(&mut history.activity, Utc::now().timestamp());
     snapshot.last_sync = history.last_sync;
     snapshot.activity = history.activity;
     snapshot.failed = history.failed;
@@ -514,10 +542,23 @@ pub fn refresh_history(snapshot: &mut Snapshot) {
 }
 
 fn read_history(dir: &Path) -> History {
-    fs::read(dir.join("history.json"))
+    let mut history: History = fs::read(dir.join("history.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    // Older history files have no `created`. Recover it from the displayed timestamp so an upgrade
+    // keeps the existing rows instead of expiring them all at once.
+    for item in history
+        .activity
+        .iter_mut()
+        .chain(history.failed.iter_mut())
+        .chain(history.conflicts.iter_mut())
+    {
+        if item.created == 0 {
+            item.created = parse_stamp(&item.time).unwrap_or_default();
+        }
+    }
+    history
 }
 
 // save_history writes the feed atomically and best-effort: history is a convenience, so a read-only
@@ -632,6 +673,7 @@ pub fn push(
     let item = entry(level, category, path, message);
     if let Ok(mut rt) = shared.lock() {
         upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
+        prune_activity(&mut rt.snapshot.activity, item.created);
         if level == "Error" {
             upsert(&mut rt.snapshot.failed, item.clone(), 100);
         }
@@ -659,6 +701,21 @@ fn push_progress(
     item.total = total;
     if let Ok(mut rt) = shared.lock() {
         upsert(&mut rt.snapshot.activity, item, ACTIVITY_CAP);
+        let _ = app.emit("state-changed", rt.snapshot.clone());
+    }
+}
+
+// feed_tick re-renders the feed so routine rows expire even when nothing else changes. Without it
+// a finished transfer would sit on screen until the next sync happened to emit a snapshot. The
+// snapshot is only emitted when a row actually expired, so an idle app stays quiet.
+pub fn feed_tick(shared: &Shared, app: &AppHandle) {
+    let Ok(mut rt) = shared.lock() else {
+        return;
+    };
+    let before = rt.snapshot.activity.len();
+    prune_activity(&mut rt.snapshot.activity, Utc::now().timestamp());
+    if rt.snapshot.activity.len() != before {
+        save_history(&rt.snapshot);
         let _ = app.emit("state-changed", rt.snapshot.clone());
     }
 }
@@ -923,8 +980,18 @@ fn wildcard(pattern: &[u8], value: &[u8]) -> bool {
     p == pattern.len()
 }
 
+// Word, Excel and LibreOffice create a lock file beside every document they open. Syncing those
+// would make an open document look edited on every other device, so they never leave the machine.
+fn is_office_lock(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.starts_with("~$") || (name.starts_with(".~lock.") && name.ends_with('#'))
+}
+
 pub(crate) fn is_included(settings: &Settings, path: &str) -> bool {
     let path = normalized_rule(path);
+    if is_office_lock(&path) {
+        return false;
+    }
     let included = settings.include_roots.is_empty()
         || settings.include_roots.iter().any(|root| {
             let root = normalized_rule(root);
@@ -1326,11 +1393,28 @@ fn full_reconcile(
                 state.baseline.remove(key);
             }
             (Some(_), _, _, false, true) => {
+                let mut removed = true;
                 if let Some((p, _)) = local.get(key) {
-                    fs::remove_file(safe(root, p)?).map_err(|e| e.to_string())?;
-                    push(shared, app, "Info", "Delete", p, "Deleted locally");
+                    // An open document cannot be deleted on Windows. Keep the baseline entry so the
+                    // next cycle retries, rather than aborting every other path in this one.
+                    match fs::remove_file(safe(root, p)?) {
+                        Ok(()) => push(shared, app, "Info", "Delete", p, "Deleted locally"),
+                        Err(e) => {
+                            push(
+                                shared,
+                                app,
+                                "Error",
+                                "Delete",
+                                p,
+                                format!("Cannot delete file (is it open?): {e}"),
+                            );
+                            removed = false;
+                        }
+                    }
                 }
-                state.baseline.remove(key);
+                if removed {
+                    state.baseline.remove(key);
+                }
             }
             _ => {}
         }
@@ -1462,11 +1546,37 @@ fn incremental_reconcile(
                     let local_path = safe(root, &rel)?;
                     // Only delete when the local bytes are still the synchronized ones; anything
                     // else means an edit that must survive the remote delete.
-                    if local_conflicts_with_remote(root, &rel, baseline, None)? {
+                    let locked = if local_conflicts_with_remote(root, &rel, baseline, None)? {
                         conflict(root, &rel, shared, app)?;
+                        false
                     } else if local_path.exists() {
-                        fs::remove_file(&local_path).map_err(|e| e.to_string())?;
-                        push(shared, app, "Info", "Delete", &ch.path, "Deleted locally");
+                        match fs::remove_file(&local_path) {
+                            Ok(()) => {
+                                push(shared, app, "Info", "Delete", &ch.path, "Deleted locally");
+                                false
+                            }
+                            // An open document stays; keep the baseline entry so the next cycle
+                            // retries the delete instead of leaving the file untracked.
+                            Err(e) => {
+                                push(
+                                    shared,
+                                    app,
+                                    "Error",
+                                    "Delete",
+                                    &ch.path,
+                                    format!("Cannot delete file (is it open?): {e}"),
+                                );
+                                true
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    if locked {
+                        // Keep the baseline entry so the next full reconcile retries the delete.
+                        // The cursor still advances: stalling it would replay every later change.
+                        save_state(settings, &state)?;
+                        continue;
                     }
                     // Drop the baseline entry even when the file was already absent, otherwise
                     // the next cycle reads it as a local deletion and issues a doomed DELETE.
@@ -1958,6 +2068,16 @@ fn part_path(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.nodrive-part"))
 }
 
+// Swaps a finished download into place. Windows refuses to replace a file another program holds
+// open, which is the normal state of a document being edited in Word, so the caller reports the
+// one path and retries on a later cycle instead of failing the whole sync.
+fn install_file(part: &Path, target: &Path) -> std::io::Result<()> {
+    if target.exists() {
+        fs::remove_file(target)?;
+    }
+    fs::rename(part, target)
+}
+
 fn download(
     c: &Client,
     a: &str,
@@ -1986,10 +2106,18 @@ fn download(
     if offset > 0 && offset == r.size.max(0) as u64 {
         if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&r.hash))? {
             conflict(root, p, shared, app)?;
-        } else if target.exists() {
-            fs::remove_file(&target).map_err(|e| e.to_string())?;
         }
-        fs::rename(&part, &target).map_err(|e| e.to_string())?;
+        if let Err(e) = install_file(&part, &target) {
+            push(
+                shared,
+                app,
+                "Error",
+                "Download",
+                p,
+                format!("Cannot write file (is it open?): {e}"),
+            );
+            return Ok(());
+        }
         st.baseline.insert(
             k.into(),
             Baseline {
@@ -2056,10 +2184,18 @@ fn download(
     // newer local bytes are preserved instead of being overwritten by this download.
     if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&actual))? {
         conflict(root, p, shared, app)?;
-    } else if target.exists() {
-        fs::remove_file(&target).map_err(|e| e.to_string())?;
     }
-    fs::rename(part, target).map_err(|e| e.to_string())?;
+    if let Err(e) = install_file(&part, &target) {
+        push(
+            shared,
+            app,
+            "Error",
+            "Download",
+            p,
+            format!("Cannot write file (is it open?): {e}"),
+        );
+        return Ok(());
+    }
     st.baseline.insert(
         k.into(),
         Baseline {
@@ -2527,6 +2663,61 @@ mod tests {
     }
 
     #[test]
+    fn routine_rows_expire_but_open_work_does_not() {
+        let now = 1_700_000_000;
+        let aged = |level: &str, category: &str, path: &str, created: i64| {
+            let mut item = entry(level, category, path, path);
+            item.created = created;
+            item
+        };
+        let mut running = aged("Info", "Download", "big.bin", now - ACTIVITY_TTL - 1);
+        running.active = true;
+        let mut list = vec![
+            aged("Info", "Upload", "old.txt", now - ACTIVITY_TTL - 1),
+            aged("Info", "Upload", "fresh.txt", now - 10),
+            // The Failed tab keeps its own list, so a stale error still leaves the ticker.
+            aged("Error", "Download", "locked.docx", now - ACTIVITY_TTL - 1),
+            running,
+            aged("Warning", "Conflict", "dup.docx", now - ACTIVITY_TTL - 1),
+            // Rows persisted before the timestamp existed must not vanish on upgrade.
+            aged("Info", "Upload", "legacy.txt", 0),
+        ];
+        prune_activity(&mut list, now);
+        let paths: Vec<&str> = list.iter().map(|x| x.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["fresh.txt", "big.bin", "dup.docx", "legacy.txt"]
+        );
+    }
+
+    #[test]
+    fn old_history_rows_get_a_timestamp() {
+        let dir = std::env::temp_dir().join(format!(
+            "nodrive-history-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let mut item = entry("Info", "Upload", "a.txt", "Uploaded");
+        item.created = 0;
+        let history = History {
+            last_sync: None,
+            activity: vec![item],
+            ..Default::default()
+        };
+        fs::write(
+            dir.join("history.json"),
+            serde_json::to_vec(&history).unwrap(),
+        )
+        .unwrap();
+        let restored = read_history(&dir);
+        assert!(
+            restored.activity[0].created > 0,
+            "timestamp backfilled from the displayed time"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn clearing_history_keeps_running_transfers() {
         let mut snapshot = load().snapshot;
         let mut running = entry("Info", "Download", "big.bin", "big.bin");
@@ -2872,6 +3063,19 @@ mod tests {
         assert!(!is_included(&value, "Music/song.mp3"));
         assert!(!is_included(&value, "Documents/draft.tmp"));
         assert!(!is_included(&value, "Documents/private/secret.txt"));
+    }
+
+    // Word and LibreOffice leave a lock file beside every open document. Syncing it makes an open
+    // file look edited on every other device, so it must be skipped without any user configuration.
+    #[test]
+    fn skips_office_lock_files() {
+        let value = settings("https://drive.example.com", "C:\\Sync");
+        assert!(!is_included(&value, "Docs/~$LAPORAN PRODUKSI.docx"));
+        assert!(!is_included(&value, "Docs/sub/~$Budget.xlsx"));
+        assert!(!is_included(&value, "Docs/.~lock.report.odt#"));
+        assert!(is_included(&value, "Docs/LAPORAN PRODUKSI.docx"));
+        // A real document whose name merely ends in ~ is not a lock file.
+        assert!(is_included(&value, "Docs/notes~.txt"));
     }
 
     #[test]

@@ -343,6 +343,8 @@ fn worker(app: AppHandle, shared: Shared) {
                 }
             }
             thread::sleep(Duration::from_secs(1));
+            // Routine feed rows age out on their own, so the feed never needs a sync to be running.
+            sync::feed_tick(&shared, &app);
         }
     });
 }

@@ -15,6 +15,7 @@ type Activity = {
   transferred: number;
   total: number | null;
   saved_as: string;
+  created: number;
 };
 
 type Settings = {
@@ -116,7 +117,7 @@ root.innerHTML = `
       </section>
 
       <section class="page" data-view="activity">
-        <header class="page-header compact"><div><h1>Activity</h1><p class="subtitle">Monitor transfers and sync issues.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
+        <header class="page-header compact"><div><h1>Activity</h1><p class="subtitle">Recent transfers, cleared after 5 minutes. Failures stay under Failed.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
         <div class="filter-tabs" role="tablist" aria-label="Activity filter"><button class="active" data-filter="all" role="tab">All <span id="allCount">0</span></button><button data-filter="failed" role="tab">Failed <span id="filterFailedCount">0</span></button></div>
         <section class="panel list-panel"><div id="activityList" class="activity-list full"></div></section>
       </section>

@@ -84,7 +84,7 @@
 
     <main>
       <header>
-        <div><h2>My files</h2><p class="header-copy">Browse and manage files stored on your server.</p></div>
+        <div><h2>My files</h2><p class="header-copy">Files stored on this server</p></div>
         <div class="header-actions"><button id="newFolderButton" class="secondary" type="button"><svg class="ic" aria-hidden="true"><use href="#i-plus"/></svg>New folder</button><button id="uploadButton" class="upload-button" type="button"><svg class="ic" aria-hidden="true"><use href="#i-upload"/></svg>Upload</button></div>
         <input id="fileInput" type="file" multiple hidden><input id="folderInput" type="file" webkitdirectory hidden>
       </header>
@@ -97,7 +97,7 @@
       <div id="trashToolbar" class="toolbar hidden"><button id="restoreAllButton" class="secondary" type="button">Restore all</button><button id="emptyTrashButton" class="danger-button" type="button">Empty trash</button></div>
       <form id="searchForm" class="search-form hidden" role="search">
         <label class="sr-only" for="searchInput">Search files</label>
-        <input id="searchInput" type="search" placeholder="Search by file name or path" required>
+        <input id="searchInput" type="search" placeholder="Search" required>
         <button class="primary" type="submit">Search</button>
       </form>
       <div id="bulkBar" class="bulk-bar hidden"><strong id="selectedCount">0 selected</strong><div class="bulk-actions"><button id="bulkDownloadButton" class="secondary" type="button">Download as ZIP</button><button id="bulkDeleteButton" class="danger-button" type="button">Delete selected</button></div></div>
