@@ -546,8 +546,8 @@ fn read_history(dir: &Path) -> History {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
-    // Older history files have no `created`. Recover it from the displayed timestamp so an upgrade
-    // keeps the existing rows instead of expiring them all at once.
+    // Older history files have no `created`. Recover it from the displayed timestamp so those rows
+    // age out on their real age instead of all at once (or never, if they were left at 0).
     for item in history
         .activity
         .iter_mut()
