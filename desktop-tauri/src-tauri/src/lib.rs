@@ -2,12 +2,22 @@ mod secret;
 mod sync;
 mod watch;
 
-use std::{process::Command, sync::Arc, thread, time::Duration};
+use std::{
+    process::Command,
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
 use sync::{Settings, Shared, Snapshot};
 use tauri::{
+    image::Image,
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, Rect, State, WebviewUrl,
+    WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
 
 struct AppState(Shared);
@@ -124,6 +134,12 @@ fn toggle_sync(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, S
     let snapshot = rt.snapshot.clone();
     let _ = app.emit("state-changed", snapshot.clone());
     Ok(snapshot)
+}
+
+#[tauri::command]
+fn open_main(app: AppHandle) {
+    hide_summary(&app);
+    show(&app);
 }
 
 #[tauri::command]
@@ -282,6 +298,123 @@ fn show(app: &AppHandle) {
     }
 }
 
+const TRAY_ID: &str = "nodrive";
+const SUMMARY_WIDTH: f64 = 344.0;
+const SUMMARY_HEIGHT: f64 = 400.0;
+
+// The toggle item is kept managed so its label can follow the paused state without rebuilding
+// the menu, which Windows would not let us swap cheaply.
+struct TrayMenu(MenuItem<tauri::Wry>);
+
+// TRAY_TONE remembers what the tray currently shows: 0 running, 1 paused, 2 never applied. The
+// one-second worker loop is the only writer, so the shell is touched only when the state flips.
+static TRAY_TONE: AtomicU8 = AtomicU8::new(2);
+
+// Windows reports a double click as Click, DoubleClick, Click. The trailing Click would reopen
+// the summary the user just replaced with the main window, so it is swallowed for a moment.
+static LAST_DOUBLE: Mutex<Option<Instant>> = Mutex::new(None);
+
+// gray_rgba flattens pixels toward a light gray while keeping their alpha, so a paused tray
+// reads as inactive without losing the icon's silhouette.
+fn gray_rgba(rgba: &[u8]) -> Vec<u8> {
+    rgba.chunks_exact(4)
+        .flat_map(|pixel| {
+            let luma =
+                (pixel[0] as u32 * 299 + pixel[1] as u32 * 587 + pixel[2] as u32 * 114) / 1000;
+            let gray = (luma * 35 / 100 + 160 * 65 / 100) as u8;
+            [gray, gray, gray, pixel[3]]
+        })
+        .collect()
+}
+
+// gray_icon builds the muted variant from the icon Tauri already loaded, so no image-decoding
+// feature is needed.
+fn gray_icon(app: &AppHandle) -> Option<Image<'static>> {
+    let source = app.default_window_icon()?;
+    let rgba = gray_rgba(source.rgba());
+    Some(Image::new_owned(rgba, source.width(), source.height()))
+}
+
+// apply_tray keeps icon, tooltip, and menu label in step with `running`. Calling it from the
+// worker loop covers every path that flips the flag: the commands, a rejected password, a reset.
+fn apply_tray(app: &AppHandle, running: bool) {
+    let tone = u8::from(!running);
+    if TRAY_TONE.swap(tone, Ordering::Relaxed) == tone {
+        return;
+    }
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        let icon = if running {
+            app.default_window_icon().cloned()
+        } else {
+            gray_icon(app)
+        };
+        let _ = tray.set_icon(icon);
+        let _ = tray.set_tooltip(Some(if running {
+            "NoDrive · syncing"
+        } else {
+            "NoDrive · paused"
+        }));
+    }
+    let _ = app
+        .state::<TrayMenu>()
+        .0
+        .set_text(if running { "Pause" } else { "Resume" });
+}
+
+fn hide_summary(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("summary") {
+        let _ = window.hide();
+    }
+}
+
+// place_summary parks the popup above the tray icon, right-aligned with it and clamped to the
+// screen that owns the icon, so a taskbar at the bottom or top both work.
+fn place_summary(app: &AppHandle, window: &WebviewWindow, rect: Rect) {
+    let icon = rect.position.to_physical::<i32>(1.0);
+    let icon_size = rect.size.to_physical::<u32>(1.0);
+    let Some(monitor) = app
+        .monitor_from_point(icon.x as f64, icon.y as f64)
+        .ok()
+        .flatten()
+    else {
+        return;
+    };
+    let scale = monitor.scale_factor();
+    let width = (SUMMARY_WIDTH * scale).round() as u32;
+    let height = (SUMMARY_HEIGHT * scale).round() as u32;
+    let _ = window.set_size(PhysicalSize::new(width, height));
+    let area = monitor.work_area();
+    let max_x = area.position.x + area.size.width as i32 - width as i32;
+    let x = (icon.x + icon_size.width as i32 - width as i32).clamp(area.position.x, max_x);
+    let above = icon.y - height as i32;
+    let y = if above >= area.position.y {
+        above
+    } else {
+        icon.y + icon_size.height as i32
+    };
+    let _ = window.set_position(PhysicalPosition::new(x, y));
+}
+
+// show_summary parks the panel above the tray icon. It always shows instead of toggling: the
+// panel hides itself when it loses focus, so by the time the click is released a toggle would
+// read "hidden" and reopen what the user just dismissed.
+fn show_summary(app: &AppHandle, rect: Rect) {
+    let Some(window) = app.get_webview_window("summary") else {
+        return;
+    };
+    place_summary(app, &window, rect);
+    let _ = window.show();
+    let _ = window.set_focus();
+}
+
+fn recent_double_click() -> bool {
+    LAST_DOUBLE
+        .lock()
+        .ok()
+        .and_then(|slot| *slot)
+        .is_some_and(|at| at.elapsed() < Duration::from_millis(600))
+}
+
 fn worker(app: AppHandle, shared: Shared) {
     thread::spawn(move || {
         let mut last_run = None;
@@ -304,6 +437,7 @@ fn worker(app: AppHandle, shared: Shared) {
                         >= Duration::from_secs(if interval == 0 { 5 } else { interval * 60 })
                 })
                 .unwrap_or(true);
+            apply_tray(&app, running);
             // A local edit wakes the cycle early; the flag is cleared before the run so an edit
             // that happens during the cycle schedules the next one instead of being lost.
             let changed = running && fs_dirty;
@@ -355,18 +489,21 @@ pub fn run() {
     tauri::Builder::default()
         .manage(AppState(shared.clone()))
         .setup(move |app| {
-            let show_item = MenuItem::with_id(app, "show", "Open NoDrive", true, None::<&str>)?;
-            let pause_item =
-                MenuItem::with_id(app, "toggle", "Pause / Resume", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Show NoDrive", true, None::<&str>)?;
+            let pause_item = MenuItem::with_id(app, "toggle", "Pause", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Exit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &pause_item, &quit_item])?;
-            TrayIconBuilder::new()
+            app.manage(TrayMenu(pause_item.clone()));
+            TrayIconBuilder::with_id(TRAY_ID)
                 .icon(app.default_window_icon().unwrap().clone())
                 .tooltip("NoDrive")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => show(app),
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => {
+                        hide_summary(app);
+                        show(app);
+                    }
                     "toggle" => {
                         let state = app.state::<AppState>();
                         let _ = toggle_sync(app.clone(), state);
@@ -375,16 +512,53 @@ pub fn run() {
                     _ => {}
                 })
                 .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        show(tray.app_handle());
+                    let app = tray.app_handle();
+                    match event {
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            rect,
+                            ..
+                        } => {
+                            // Swallow the click that follows a double click, otherwise the summary
+                            // would pop back up behind the window the user just opened.
+                            if recent_double_click() {
+                                return;
+                            }
+                            show_summary(app, rect);
+                        }
+                        TrayIconEvent::DoubleClick {
+                            button: MouseButton::Left,
+                            ..
+                        } => {
+                            if let Ok(mut slot) = LAST_DOUBLE.lock() {
+                                *slot = Some(Instant::now());
+                            }
+                            hide_summary(app);
+                            show(app);
+                        }
+                        _ => {}
                     }
                 })
                 .build(app)?;
+            // The summary is a frameless, always-on-top panel that is created hidden and shown
+            // from the tray. It ignores its own close button so only the tray toggles it.
+            let summary = WebviewWindowBuilder::new(app, "summary", WebviewUrl::App("summary.html".into()))
+                .title("NoDrive")
+                .inner_size(SUMMARY_WIDTH, SUMMARY_HEIGHT)
+                .resizable(false)
+                .decorations(false)
+                .shadow(true)
+                .always_on_top(true)
+                .skip_taskbar(true)
+                .visible(false)
+                .build()?;
+            let handle = app.handle().clone();
+            summary.on_window_event(move |event| {
+                if let WindowEvent::Focused(false) = event {
+                    hide_summary(&handle);
+                }
+            });
             if std::env::args().any(|x| x == "--hidden") {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
@@ -405,6 +579,7 @@ pub fn run() {
             save_settings,
             test_connection,
             toggle_sync,
+            open_main,
             retry_sync,
             clear_activity,
             reset_client,
@@ -417,4 +592,21 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoDrive");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::gray_rgba;
+
+    #[test]
+    fn paused_icon_keeps_alpha_and_drops_color() {
+        let source = [255u8, 0, 0, 255, 0, 64, 200, 128];
+        let gray = gray_rgba(&source);
+        assert_eq!(gray.len(), source.len(), "every pixel keeps its four channels");
+        assert_eq!(&gray[..3], &[gray[0]; 3], "red becomes a neutral gray");
+        assert_eq!(gray[3], 255, "opaque pixels stay opaque");
+        assert_eq!(&gray[4..7], &[gray[4]; 3], "blue becomes a neutral gray");
+        assert_eq!(gray[7], 128, "translucency is preserved");
+        assert!(gray[0] > 100, "the muted icon stays visible on dark taskbars");
+    }
 }
