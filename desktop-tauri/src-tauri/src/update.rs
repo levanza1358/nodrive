@@ -16,6 +16,14 @@ use std::time::Duration;
 
 use crate::sync;
 
+// The wrapper must not flash a console window: an update is invisible.
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const DETACHED_PROCESS: u32 = 0x0000_0008;
+
 const FEED: &str = "https://git.miraya.my.id/api/v1/repos/kmzway000/nodrive/releases?limit=1";
 
 // A build that fails to install must not be retried on the next tick: without this a broken asset
@@ -125,20 +133,30 @@ fn install(release: &Release, version: &str) -> Result<(), String> {
     // /UPDATE keeps the settings and the stored password; /S makes it silent. The child is left to
     // run on its own: it has to outlive this process, since the executable it replaces is ours.
     // A silent install does not start the app, so the chain ends by launching it again: an update
-    // must never leave the user with no client running.
+    // must never leave the user with no client running. `timeout` is not used here on purpose: it
+    // needs a console and fails when the wrapper is detached, which pops an error window.
     let app = std::env::current_exe().map_err(|e| e.to_string())?;
     let script = format!(
-        "timeout /t 3 /nobreak >nul & start \"\" /wait \"{}\" /S /UPDATE & start \"\" \"{}\"",
+        "start \"\" /wait \"{}\" /S /UPDATE & start \"\" \"{}\"",
         exe.display(),
         app.display()
     );
-    Command::new("cmd")
-        .arg("/C")
-        .arg(script)
-        .spawn()
-        .map_err(|e| format!("cannot start installer: {e}"))?;
+    spawn_wrapper(&script)?;
     sync::log_line("Info", "Update", "", "installer started, exiting".to_string());
     std::process::exit(0);
+}
+
+// spawn_wrapper hands the installer-and-relaunch chain to cmd and leaves it behind. It is windowless:
+// a visible console during an update would look like a crash.
+fn spawn_wrapper(script: &str) -> Result<(), String> {
+    let mut command = Command::new("cmd");
+    command.arg("/C").arg(script);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+    command
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start installer: {e}"))
 }
 
 fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset, String> {
