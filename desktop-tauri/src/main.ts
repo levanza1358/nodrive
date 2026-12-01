@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 import logo from "./assets/logo.png";
 import { icon } from "./assets/icons";
@@ -43,6 +44,7 @@ type Snapshot = {
   failed: Activity[];
   conflicts: Activity[];
   checkpoint: Checkpoint | null;
+  needs_setup: boolean;
 };
 
 type BuildInfo = {
@@ -54,9 +56,10 @@ type PlatformInfo = {
   os: string;
   secret_store: string;
   autostart: string;
+  suggested_folder: string;
 };
 
-const platform: PlatformInfo = { os: "", secret_store: "this computer", autostart: "Start at login" };
+const platform: PlatformInfo = { os: "", secret_store: "this computer", autostart: "Start at login", suggested_folder: "" };
 
 function syncFolderPlaceholder(): string {
   return platform.os === "windows" ? "C:\\Users\\You\\NoDrive" : `${platform.os === "macos" ? "/Users/You" : "/home/you"}/NoDrive`;
@@ -140,6 +143,24 @@ root.innerHTML = `
       </section>
     </main>
   </div>
+  <section id="setupScreen" class="setup-screen hidden" aria-labelledby="setupTitle">
+    <form id="setupForm" class="panel setup-card" novalidate>
+      <div class="brand"><img class="brand-mark" src="${logo}" alt="" width="34" height="34"><strong>NoDrive</strong></div>
+      <h1 id="setupTitle">Connect this computer</h1>
+      <p class="subtitle">Point NoDrive at your server, then choose the folder it mirrors.</p>
+      <label for="setupServerUrl">Server URL</label>
+      <input id="setupServerUrl" name="setupServerUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required autocomplete="url">
+      <p class="field-help">HTTPS is required except for localhost development servers.</p>
+      <label for="setupPassword">Password</label>
+      <div class="password-field"><input id="setupPassword" name="setupPassword" type="password" autocomplete="current-password" required><button id="setupShowPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div>
+      <p class="field-help">Stored in <span id="setupSecretStore">this computer's credential store</span>.</p>
+      <label for="setupFolder">Sync folder</label>
+      <div class="setup-folder-row"><input id="setupFolder" name="setupFolder" type="text" spellcheck="false" required><button id="setupBrowse" class="button secondary" type="button">Browse</button></div>
+      <p class="field-help">Must be empty the first time it is linked. Files in it are mirrored to the server.</p>
+      <div id="setupError" class="setup-error hidden" role="alert"></div>
+      <div class="form-actions"><button id="setupSubmit" class="button primary" type="submit">Start syncing</button><span id="setupResult" class="test-result" aria-live="polite"></span></div>
+    </form>
+  </section>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <div id="confirmBackdrop" class="modal-backdrop hidden">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
@@ -276,6 +297,7 @@ const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, (character) => (
 
 function render(value: Snapshot) {
   snapshot = value;
+  showSetup(value.needs_setup);
   const tone = statusTone(value.status, value.running);
   const label = friendlyStatus(value.status);
   element("sideStatus").textContent = label;
@@ -435,6 +457,59 @@ async function openFolder() { await run(() => invoke("open_sync_folder"), "Could
 
 const listValue = (id: string) => element<HTMLTextAreaElement>(id).value.split(/[\n,]/).map((value) => value.trim()).filter(Boolean);
 
+// The setup screen reuses save_settings: it already validates the URL, refuses a populated folder
+// on a first bind, and proves the password by logging in. Errors belong next to the fields here.
+function showSetup(show: boolean) {
+  element("setupScreen").classList.toggle("hidden", !show);
+  document.querySelector<HTMLElement>(".app-shell")?.classList.toggle("hidden", show);
+}
+
+function setupError(message: string) {
+  const box = element("setupError");
+  box.textContent = message;
+  box.classList.toggle("hidden", !message);
+}
+
+async function browseFolder() {
+  try {
+    const picked = await open({ directory: true, multiple: false, title: "Choose the NoDrive folder" });
+    if (typeof picked === "string") element<HTMLInputElement>("setupFolder").value = picked;
+  } catch (error) {
+    setupError(String(error).replace(/^Error:\s*/, ""));
+  }
+}
+
+async function submitSetup(event: SubmitEvent) {
+  event.preventDefault();
+  const form = event.currentTarget as HTMLFormElement;
+  if (!form.reportValidity()) return;
+  const button = element<HTMLButtonElement>("setupSubmit");
+  button.disabled = true;
+  element("setupResult").textContent = "Connecting…";
+  setupError("");
+  try {
+    const value = await invoke<Snapshot>("save_settings", {
+      serverUrl: element<HTMLInputElement>("setupServerUrl").value.trim(),
+      syncFolder: element<HTMLInputElement>("setupFolder").value.trim(),
+      password: element<HTMLInputElement>("setupPassword").value,
+      startWithWindows: true,
+      includeRoots: [],
+      excludePatterns: [],
+      bandwidthLimitKib: 0,
+      scheduleIntervalMinutes: 0,
+    });
+    render(value);
+    void refreshStamp(value.settings.server_url);
+    toast("Connected. Files are syncing now.");
+  } catch (error) {
+    const text = String(error).replace(/^Error:\s*/, "").trim();
+    setupError(text);
+  } finally {
+    element("setupResult").textContent = "";
+    button.disabled = false;
+  }
+}
+
 async function saveSettings(event: SubmitEvent) {
   event.preventDefault();
   const form = event.currentTarget as HTMLFormElement;
@@ -488,6 +563,14 @@ document.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((button) =
 }));
 
 element("syncButton").addEventListener("click", toggleSync);
+element("setupForm").addEventListener("submit", submitSetup);
+element("setupBrowse").addEventListener("click", () => void browseFolder());
+element("setupShowPassword").addEventListener("click", () => {
+  const input = element<HTMLInputElement>("setupPassword");
+  input.type = input.type === "password" ? "text" : "password";
+  element("setupShowPassword").innerHTML = icon(input.type === "password" ? "eye" : "eyeOff");
+  element("setupShowPassword").setAttribute("aria-label", input.type === "password" ? "Show password" : "Hide password");
+});
 element("retryButton").addEventListener("click", retrySync);
 element("activityRetryButton").addEventListener("click", retrySync);
 element("clearActivityButton").addEventListener("click", clearActivity);
@@ -551,6 +634,9 @@ async function initialize() {
     element("autostartLabel").textContent = info.autostart;
     element("autostartResetHint").textContent = info.autostart.toLowerCase();
     element<HTMLInputElement>("syncFolder").placeholder = syncFolderPlaceholder();
+    element("setupSecretStore").textContent = info.secret_store;
+    element<HTMLInputElement>("setupFolder").value = info.suggested_folder;
+    element<HTMLInputElement>("setupServerUrl").placeholder = "https://drive.example.com";
   } catch {
     platform.os = "";
   }

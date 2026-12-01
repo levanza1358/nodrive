@@ -1,6 +1,6 @@
 [package]
 name = "nodrive"
-version = "0.1.0"
+version = "0.1.5"
 description = "NoDrive desktop sync client"
 authors = ["NoDrive"]
 edition = "2021"
@@ -30,7 +30,14 @@ reqwest = { version = "0.12", features = ["blocking", "json", "rustls-tls"], def
 sha2 = "0.10"
 url = "2"
 walkdir = "2"
+tauri-plugin-dialog = "2"
+tauri-plugin-single-instance = "2"
 
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3", features = ["windows-native"] }
 winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

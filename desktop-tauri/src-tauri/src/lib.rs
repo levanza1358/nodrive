@@ -33,6 +33,9 @@ struct PlatformInfo {
     os: String,
     secret_store: String,
     autostart: String,
+    // suggested_folder pre-fills the setup screen so a first run does not need the user to invent
+    // a path. It is the same location the app already falls back to.
+    suggested_folder: String,
 }
 
 // platform_info tells the UI where credentials and autostart actually live, so the settings copy
@@ -47,6 +50,7 @@ fn platform_info() -> PlatformInfo {
         } else {
             "Start at login".into()
         },
+        suggested_folder: sync::suggested_folder(),
     }
 }
 
@@ -78,7 +82,8 @@ fn save_settings(
         schedule_interval_minutes,
     };
     sync::validate(&settings)?;
-    if sync::is_new_binding(&settings) {
+    let first_bind = sync::is_new_binding(&settings);
+    if first_bind {
         sync::ensure_empty_folder(&settings.sync_folder)?;
     }
     let password_to_check = if password.is_empty() {
@@ -89,8 +94,12 @@ fn save_settings(
     sync::test_url(&settings.server_url, &password_to_check)?;
     sync::save_settings(&settings, &password)?;
     set_autostart(start_with_windows)?;
+    if first_bind {
+        pin_to_quick_access(&app, &state, &settings.sync_folder);
+    }
     let mut rt = state.0.lock().map_err(|e| e.to_string())?;
     rt.snapshot.settings = settings;
+    rt.snapshot.needs_setup = false;
     sync::refresh_history(&mut rt.snapshot);
     if !password.is_empty() {
         rt.password = password;
@@ -182,6 +191,7 @@ fn reset_client(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, 
     rt.snapshot.failed.clear();
     rt.snapshot.conflicts.clear();
     rt.snapshot.checkpoint = None;
+    rt.snapshot.needs_setup = true;
     rt.generation += 1;
     let snapshot = rt.snapshot.clone();
     let _ = app.emit("state-changed", snapshot.clone());
@@ -290,6 +300,52 @@ fn set_autostart(enabled: bool) -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+// pin_to_quick_access asks Explorer to pin the freshly bound sync folder to Quick access, which is
+// what the Explorer sidebar shows. It runs once, on the first bind of a folder, and never blocks a
+// successful setup: an unsupported Windows build or an Explorer refusal is reported in the activity
+// feed instead.
+#[cfg(windows)]
+fn pin_to_quick_access(app: &AppHandle, state: &State<'_, AppState>, folder: &str) {
+    if let Err(e) = pin_to_quick_access_impl(folder) {
+        sync::push(
+            &state.0,
+            app,
+            "Warning",
+            "Link",
+            folder,
+            format!("Could not pin the folder to Quick access: {e}"),
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn pin_to_quick_access(_app: &AppHandle, _state: &State<'_, AppState>, _folder: &str) {}
+
+#[cfg(windows)]
+fn pin_to_quick_access_impl(folder: &str) -> Result<(), String> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    // "pintohome" is Explorer's own Pin to Quick access verb; ShellExecuteW runs it without opening
+    // the folder. The shell returns a value above 32 on success.
+    let ws = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+    let (verb, target) = (ws("pintohome"), ws(folder));
+    let code = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_HIDE,
+        )
+    } as isize;
+    if code > 32 {
+        return Ok(());
+    }
+    Err(format!("Explorer returned {code}"))
+}
+
 fn show(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("main") {
         let _ = window.show();
@@ -313,6 +369,10 @@ static TRAY_TONE: AtomicU8 = AtomicU8::new(2);
 // Windows reports a double click as Click, DoubleClick, Click. The trailing Click would reopen
 // the summary the user just replaced with the main window, so it is swallowed for a moment.
 static LAST_DOUBLE: Mutex<Option<Instant>> = Mutex::new(None);
+
+// The panel hides itself when it loses focus, which is what a tray click does before the click is
+// even released. Remembering when that happened is what lets a second click read as "it was open".
+static LAST_BLUR: Mutex<Option<Instant>> = Mutex::new(None);
 
 // gray_rgba flattens pixels toward a light gray while keeping their alpha, so a paused tray
 // reads as inactive without losing the icon's silhouette.
@@ -395,9 +455,7 @@ fn place_summary(app: &AppHandle, window: &WebviewWindow, rect: Rect) {
     let _ = window.set_position(PhysicalPosition::new(x, y));
 }
 
-// show_summary parks the panel above the tray icon. It always shows instead of toggling: the
-// panel hides itself when it loses focus, so by the time the click is released a toggle would
-// read "hidden" and reopen what the user just dismissed.
+// show_summary parks the panel above the tray icon and opens it.
 fn show_summary(app: &AppHandle, rect: Rect) {
     let Some(window) = app.get_webview_window("summary") else {
         return;
@@ -407,12 +465,41 @@ fn show_summary(app: &AppHandle, rect: Rect) {
     let _ = window.set_focus();
 }
 
+// summary_open tells whether the panel is up, or was up until the focus loss this very click
+// caused. Windows moves focus before the tray reports the click, so a plain is_visible check would
+// always answer "closed" and reopen the panel the user meant to dismiss.
+fn summary_open(app: &AppHandle) -> bool {
+    if let Some(window) = app.get_webview_window("summary") {
+        if window.is_visible().unwrap_or(false) {
+            return true;
+        }
+    }
+    within_click_window(LAST_BLUR.lock().ok().and_then(|slot| *slot), Instant::now())
+}
+
+// toggle_summary is what a left click on the tray does: open the panel, or close it when it is
+// already showing.
+fn toggle_summary(app: &AppHandle, rect: Rect) {
+    if summary_open(app) {
+        hide_summary(app);
+        if let Ok(mut slot) = LAST_BLUR.lock() {
+            *slot = None;
+        }
+    } else {
+        show_summary(app, rect);
+    }
+}
+
+// within_click_window answers whether `at` is recent enough to belong to the click in progress.
+fn within_click_window(at: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(600))
+}
+
 fn recent_double_click() -> bool {
-    LAST_DOUBLE
-        .lock()
-        .ok()
-        .and_then(|slot| *slot)
-        .is_some_and(|at| at.elapsed() < Duration::from_millis(600))
+    within_click_window(
+        LAST_DOUBLE.lock().ok().and_then(|slot| *slot),
+        Instant::now(),
+    )
 }
 
 fn worker(app: AppHandle, shared: Shared) {
@@ -424,7 +511,9 @@ fn worker(app: AppHandle, shared: Shared) {
                 .lock()
                 .map(|x| {
                     (
-                        x.snapshot.running,
+                        // A stored password from an earlier profile must not start a sync before
+                        // the setup screen has bound a server and folder.
+                        x.snapshot.running && !x.snapshot.needs_setup,
                         x.snapshot.settings.schedule_interval_minutes,
                         x.generation,
                         x.fs_dirty,
@@ -486,7 +575,21 @@ fn worker(app: AppHandle, shared: Shared) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let shared = Arc::new(std::sync::Mutex::new(sync::load()));
-    tauri::Builder::default()
+    let mut builder = tauri::Builder::default();
+    // Only one client may run at a time: a second launch hands its arguments to the first and
+    // exits. Dev builds skip this so two test instances can run side by side.
+    if !tauri::is_dev() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+            // An autostart launch must not pop the window over whatever the user is doing.
+            if args.iter().any(|x| x == "--hidden") {
+                return;
+            }
+            hide_summary(app);
+            show(app);
+        }));
+    }
+    builder
+        .plugin(tauri_plugin_dialog::init())
         .manage(AppState(shared.clone()))
         .setup(move |app| {
             let show_item = MenuItem::with_id(app, "show", "Show NoDrive", true, None::<&str>)?;
@@ -525,7 +628,7 @@ pub fn run() {
                             if recent_double_click() {
                                 return;
                             }
-                            show_summary(app, rect);
+                            toggle_summary(app, rect);
                         }
                         TrayIconEvent::DoubleClick {
                             button: MouseButton::Left,
@@ -548,7 +651,9 @@ pub fn run() {
                 .inner_size(SUMMARY_WIDTH, SUMMARY_HEIGHT)
                 .resizable(false)
                 .decorations(false)
-                .shadow(true)
+                // Windows draws its own 1px frame around a shadowed frameless window, but only on
+                // three sides, which reads as a half-drawn border. The panel draws its own edge.
+                .shadow(false)
                 .always_on_top(true)
                 .skip_taskbar(true)
                 .visible(false)
@@ -556,6 +661,9 @@ pub fn run() {
             let handle = app.handle().clone();
             summary.on_window_event(move |event| {
                 if let WindowEvent::Focused(false) = event {
+                    if let Ok(mut slot) = LAST_BLUR.lock() {
+                        *slot = Some(Instant::now());
+                    }
                     hide_summary(&handle);
                 }
             });
@@ -596,7 +704,8 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::gray_rgba;
+    use super::{gray_rgba, within_click_window};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn paused_icon_keeps_alpha_and_drops_color() {
@@ -608,5 +717,20 @@ mod tests {
         assert_eq!(&gray[4..7], &[gray[4]; 3], "blue becomes a neutral gray");
         assert_eq!(gray[7], 128, "translucency is preserved");
         assert!(gray[0] > 100, "the muted icon stays visible on dark taskbars");
+    }
+
+    #[test]
+    fn a_fresh_focus_loss_counts_as_an_open_panel() {
+        let now = Instant::now();
+        assert!(within_click_window(Some(now), now), "same click closes it");
+        assert!(within_click_window(
+            Some(now - Duration::from_millis(120)),
+            now
+        ));
+        assert!(
+            !within_click_window(Some(now - Duration::from_millis(5000)), now),
+            "an old focus loss is not this click"
+        );
+        assert!(!within_click_window(None, now), "never shown means closed");
     }
 }

@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::{Read, Seek, SeekFrom, Write},
+    io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     thread,
@@ -70,6 +70,9 @@ pub struct Snapshot {
     // shown instead of a vague "last sync" so a user can see how far this device actually got.
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
+    // needs_setup is true only until settings.json exists. The defaults for server and folder are
+    // plausible enough that nothing else can tell a fresh install from a configured one.
+    pub needs_setup: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -307,6 +310,11 @@ fn default_folder() -> String {
         .display()
         .to_string()
 }
+// suggested_folder is the default location the setup screen offers when the user has not picked
+// anything yet. The wizard shows the same path the app would use on its own.
+pub fn suggested_folder() -> String {
+    default_folder()
+}
 fn yes() -> bool {
     true
 }
@@ -426,6 +434,7 @@ pub fn load() -> Runtime {
             failed: history.failed,
             conflicts: history.conflicts,
             checkpoint,
+            needs_setup: !settings_path().exists(),
         },
         password,
         generation: 0,
@@ -502,9 +511,16 @@ fn upsert(list: &mut Vec<Activity>, item: Activity, cap: usize) {
 // clear_history drops finished entries but keeps transfers still in flight, so clearing
 // during a sync does not erase the rows that are still updating.
 pub fn clear_history(snapshot: &mut Snapshot) {
+    clear_history_in(&profile(&snapshot.settings), snapshot);
+}
+
+// clear_history_in takes the profile directory so a test can clear a throwaway profile instead of
+// the real one: this is a plain save, so pointing it at %LOCALAPPDATA% would overwrite the history
+// of whoever is running the tests.
+fn clear_history_in(dir: &Path, snapshot: &mut Snapshot) {
     snapshot.activity.retain(|x| x.active);
     snapshot.failed.clear();
-    save_history(snapshot);
+    save_history_to(dir, snapshot);
 }
 
 // History is the part of the snapshot that outlives a restart: the activity feed, the failed and
@@ -564,13 +580,17 @@ fn read_history(dir: &Path) -> History {
 // save_history writes the feed atomically and best-effort: history is a convenience, so a read-only
 // profile directory must never fail a sync cycle.
 fn save_history(snapshot: &Snapshot) {
+    save_history_to(&profile(&snapshot.settings), snapshot);
+}
+
+fn save_history_to(dir: &Path, snapshot: &Snapshot) {
     let history = History {
         last_sync: snapshot.last_sync.clone(),
         activity: snapshot.activity.clone(),
         failed: snapshot.failed.clone(),
         conflicts: snapshot.conflicts.clone(),
     };
-    write_history(&profile(&snapshot.settings), &history);
+    write_history(dir, &history);
 }
 
 fn write_history(dir: &Path, history: &History) {
@@ -625,7 +645,13 @@ fn local_conflicts_with_remote(
     if !path.is_file() {
         return Ok(false);
     }
-    let current = hash(&path)?;
+    // An unreadable file (locked, or gone mid-cycle) cannot be compared, so assume it differs:
+    // replacing or deleting it would destroy bytes nobody has read. The caller retries later.
+    let current = match hash(&path) {
+        Ok(current) => current,
+        Err(e) if is_transient_io_error(&e) => return Ok(true),
+        Err(e) => return Err(e.to_string()),
+    };
     // Already holding the incoming bytes is not a conflict; writing them changes nothing.
     if remote_hash
         .map(|h| h.eq_ignore_ascii_case(&current))
@@ -861,18 +887,38 @@ fn throttled<R: Read>(
     }
 }
 
-fn hash(path: &Path) -> Result<String, String> {
-    let mut f = fs::File::open(path).map_err(|e| e.to_string())?;
+fn hash(path: &Path) -> std::io::Result<String> {
+    let mut f = fs::File::open(path)?;
     let mut h = Sha256::new();
     let mut b = [0; 131072];
     loop {
-        let n = f.read(&mut b).map_err(|e| e.to_string())?;
+        let n = f.read(&mut b)?;
         if n == 0 {
             break;
         }
         h.update(&b[..n]);
     }
     Ok(hex::encode(h.finalize()))
+}
+
+// A save, rename, or editor temp-file swap can remove a path after the listing; an app holding the
+// file open (Excel) makes it unreadable the same way. Neither is a sync failure: keep a tracked
+// file's last known hash for this cycle and let the next scan see the final state. An untracked
+// file is simply picked up on a later cycle.
+fn hash_for_scan(path: &Path, baseline: Option<&Baseline>) -> Result<Option<String>, String> {
+    match hash(path) {
+        Ok(h) => Ok(Some(h)),
+        Err(e) if is_transient_io_error(&e) => Ok(baseline.map(|b| b.hash.clone())),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+// Windows reports a file held open by another process as "os error 32"; Rust has no ErrorKind for
+// it. Match the raw code so an open workbook is retried, not reported as a failed sync.
+fn is_transient_io_error(error: &std::io::Error) -> bool {
+    error.kind() == ErrorKind::NotFound
+        || error.kind() == ErrorKind::PermissionDenied
+        || (cfg!(windows) && error.raw_os_error() == Some(32))
 }
 
 fn profile(settings: &Settings) -> PathBuf {
@@ -1201,6 +1247,9 @@ fn full_reconcile(
         .json::<Manifest>()
         .map_err(body_error)?;
     let limiter = BandwidthLimiter::new(settings.bandwidth_limit_kib);
+    // Loaded before the walk so a file that is momentarily unreadable can fall back to the hash
+    // the last cycle recorded instead of aborting the whole scan.
+    let mut state = load_state(settings)?;
     let mut local_dirs = BTreeMap::new();
     let mut local = BTreeMap::new();
     for entry in WalkDir::new(root)
@@ -1228,7 +1277,10 @@ fn full_reconcile(
         if entry.file_type().is_dir() {
             local_dirs.insert(rel.to_lowercase(), rel);
         } else if entry.file_type().is_file() {
-            local.insert(rel.to_lowercase(), (rel, hash(entry.path())?));
+            let key = rel.to_lowercase();
+            if let Some(h) = hash_for_scan(entry.path(), state.baseline.get(&key))? {
+                local.insert(key, (rel, h));
+            }
         }
     }
     let mut remote_dirs = BTreeMap::new();
@@ -1276,7 +1328,6 @@ fn full_reconcile(
         }
         remote.insert(key, (path, value));
     }
-    let mut state = load_state(settings)?;
     let keys: BTreeMap<String, ()> = local
         .keys()
         .chain(remote.keys())
@@ -1436,6 +1487,9 @@ fn full_reconcile(
         rt.snapshot.activity.retain(|x| !x.active);
         rt.snapshot.last_sync = Some(Local::now().to_rfc3339());
         rt.snapshot.status = "Up to date".into();
+        // A finished cycle means nothing is failing now. Failure rows describe the current
+        // problem, so a cycle that succeeds retires them instead of showing an old error forever.
+        rt.snapshot.failed.clear();
         rt.snapshot.checkpoint = Some(Checkpoint {
             at: Local::now().to_rfc3339(),
             change_id: manifest.change_id.clone(),
@@ -1591,8 +1645,29 @@ fn incremental_reconcile(
                     let old = safe(root, &ch.from)?;
                     let new = safe(root, &ch.path)?;
                     if old.exists() && old != new {
-                        fs::rename(&old, &new).map_err(|e| e.to_string())?;
-                        push(shared, app, "Info", "Rename", &ch.path, "Renamed locally");
+                        match fs::rename(&old, &new) {
+                            Ok(()) => push(
+                                shared,
+                                app,
+                                "Info",
+                                "Rename",
+                                &ch.path,
+                                "Renamed locally",
+                            ),
+                            // The old name was already gone (the watcher caught a local rename
+                            // first). The next scan uploads the new spelling, so keep going.
+                            Err(e) if !old.exists() => {
+                                push(
+                                    shared,
+                                    app,
+                                    "Warning",
+                                    "Rename",
+                                    &ch.path,
+                                    format!("Skipped stale rename: {e}"),
+                                );
+                            }
+                            Err(e) => return Err(e.to_string()),
+                        }
                     }
                 }
                 if ch.is_directory {
@@ -1637,7 +1712,9 @@ fn incremental_reconcile(
         }
         if entry.file_type().is_file() {
             let key = rel.to_lowercase();
-            local.insert(key, (rel, hash(entry.path())?));
+            if let Some(h) = hash_for_scan(entry.path(), state.baseline.get(&key))? {
+                local.insert(key, (rel, h));
+            }
         }
     }
     for (key, (p, h)) in &local {
@@ -1723,6 +1800,8 @@ fn incremental_reconcile(
         rt.snapshot.activity.retain(|x| !x.active);
         rt.snapshot.last_sync = Some(Local::now().to_rfc3339());
         rt.snapshot.status = "Up to date".into();
+        // Same as the full pass: a successful cycle retires stale failure rows.
+        rt.snapshot.failed.clear();
         rt.snapshot.checkpoint = Some(Checkpoint {
             at: Local::now().to_rfc3339(),
             change_id: changes_resp.change_id.clone(),
@@ -1880,7 +1959,25 @@ fn upload(
     limiter: &Arc<BandwidthLimiter>,
 ) -> Result<(), String> {
     let path = safe(root, p)?;
-    let size = fs::metadata(&path).map_err(|e| e.to_string())?.len();
+    // The file can vanish between the scan and this upload (a save, a rename, or the editor
+    // swapping its temp file), or be held open by the app editing it. Neither is a sync failure:
+    // report the one path and retry on a later cycle, so the rest of the cycle still runs.
+    let file = match fs::File::open(&path) {
+        Ok(file) => file,
+        Err(error) if is_transient_io_error(&error) => {
+            push(
+                shared,
+                app,
+                "Warning",
+                "Upload",
+                p,
+                format!("File is temporarily unavailable; retrying next cycle: {error}"),
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    let size = file.metadata().map_err(|e| e.to_string())?.len();
     let mut body = serde_json::json!({"path": p, "size": size, "hash": h});
     if let Some(version) = v {
         body["version"] = version.into();
@@ -1890,7 +1987,7 @@ fn upload(
             c,
             a,
             s,
-            &path,
+            file,
             p,
             v,
             limiter,
@@ -1919,7 +2016,7 @@ fn upload(
             c,
             a,
             s,
-            &path,
+            file,
             p,
             v,
             limiter,
@@ -1932,7 +2029,7 @@ fn upload(
             .json::<UploadSession>()
             .map_err(body_error)?;
         let reporter = Reporter::new(shared, app, "Upload", p, session.offset, Some(size));
-        upload_resumable(c, a, s, &path, &session, v, limiter, reporter)?
+        upload_resumable(c, a, s, file, &session, v, limiter, reporter)?
     };
     if !uploaded.hash.eq_ignore_ascii_case(h) {
         return Err(format!("Server hash mismatch: {p}"));
@@ -1981,13 +2078,12 @@ fn upload_legacy(
     c: &Client,
     a: &str,
     s: &Settings,
-    path: &Path,
+    file: fs::File,
     p: &str,
     v: Option<&str>,
     limiter: &Arc<BandwidthLimiter>,
     reporter: Reporter,
 ) -> Result<Upload, String> {
-    let file = fs::File::open(path).map_err(|e| e.to_string())?;
     let mut q = c
         .put(file_endpoint(&s.server_url, p))
         .header(AUTHORIZATION, a)
@@ -2013,13 +2109,12 @@ fn upload_resumable(
     c: &Client,
     a: &str,
     s: &Settings,
-    path: &Path,
+    mut file: fs::File,
     session: &UploadSession,
     version: Option<&str>,
     limiter: &Arc<BandwidthLimiter>,
     mut reporter: Reporter,
 ) -> Result<Upload, String> {
-    let mut file = fs::File::open(path).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
     if session.offset > size {
         return Err("Upload offset exceeds file size".into());
@@ -2098,7 +2193,7 @@ fn download(
     if offset > r.size.max(0) as u64
         || (offset == r.size.max(0) as u64
             && offset > 0
-            && !hash(&part)?.eq_ignore_ascii_case(&r.hash))
+            && !hash(&part).map_err(|e| e.to_string())?.eq_ignore_ascii_case(&r.hash))
     {
         fs::remove_file(&part).map_err(|e| e.to_string())?;
         offset = 0;
@@ -2176,7 +2271,7 @@ fn download(
     if r.size >= 0 && fs::metadata(&part).map_err(|e| e.to_string())?.len() != r.size as u64 {
         return Err(format!("Size mismatch: {p}"));
     }
-    let actual = hash(&part)?;
+    let actual = hash(&part).map_err(|e| e.to_string())?;
     if !actual.eq_ignore_ascii_case(&r.hash) {
         return Err(format!("Hash mismatch: {p}"));
     }
@@ -2469,7 +2564,22 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<()
             Utc::now().format("%Y%m%d-%H%M%S")
         ));
         if !target.exists() {
-            fs::rename(&source, &target).map_err(|e| e.to_string())?;
+            if let Err(error) = fs::rename(&source, &target) {
+                // An open file cannot be moved aside. Leave the local copy untouched and retry
+                // next cycle; download/delete callers rely on this to protect local edits.
+                if is_transient_io_error(&error) {
+                    push(
+                        shared,
+                        app,
+                        "Warning",
+                        "Conflict",
+                        p,
+                        format!("File is open; cannot preserve a copy yet: {error}"),
+                    );
+                    return Ok(());
+                }
+                return Err(error.to_string());
+            }
             let saved_as = target
                 .strip_prefix(root)
                 .map(|x| x.to_string_lossy().replace('\\', "/"))
@@ -2585,6 +2695,54 @@ mod tests {
             hash(&path).unwrap(),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn hash_of_a_renamed_away_file_is_skipped() {
+        let root = temp_dir();
+        let path = root.join("Budget 18 November 2026.xls");
+        fs::write(&path, b"sheet").unwrap();
+        let listed = hash(&path).unwrap();
+        fs::rename(&path, root.join("Excalibur.xls")).unwrap();
+        assert_eq!(hash_for_scan(&path, None).unwrap(), None);
+        assert_eq!(
+            hash_for_scan(&root.join("Excalibur.xls"), None).unwrap(),
+            Some(listed)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // An app holding a file open must not fail the cycle. The last recorded hash stands in, so the
+    // path looks unchanged and the next scan retries once the lock is released.
+    #[test]
+    #[cfg(windows)]
+    fn hash_of_a_locked_file_keeps_the_recorded_hash() {
+        let root = temp_dir();
+        let path = root.join("Excalibur.xls");
+        fs::write(&path, b"sheet").unwrap();
+        let recorded = hash(&path).unwrap();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        assert!(hash(&path).is_err(), "expected the lock to block the read");
+        assert!(hash_for_scan(&path, None).unwrap().is_none());
+        assert_eq!(
+            hash_for_scan(&path, Some(&Baseline {
+                hash: recorded,
+                version: "1".into(),
+                path: "Excalibur.xls".into(),
+            }))
+            .unwrap()
+            .is_some(),
+            true
+        );
+        drop(held);
+        assert!(hash_for_scan(&path, None).unwrap().is_some());
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2719,16 +2877,31 @@ mod tests {
 
     #[test]
     fn clearing_history_keeps_running_transfers() {
-        let mut snapshot = load().snapshot;
-        let mut running = entry("Info", "Download", "big.bin", "big.bin");
+        // A throwaway profile: clearing is a plain save, so pointing this at the real app data
+        // would overwrite the history of whoever runs the tests.
+        let dir = temp_dir();
+        let mut snapshot = Snapshot {
+            status: "Syncing".into(),
+            running: true,
+            last_sync: None,
+            settings: settings("https://drive.example.com", "C:\\Sync"),
+            activity: vec![],
+            failed: vec![],
+            conflicts: vec![],
+            checkpoint: None,
+            needs_setup: false,
+        };
+        let mut running = entry("Info", "Download", "running.bin", "running.bin");
         running.active = true;
         snapshot.activity.push(running);
         snapshot.activity.push(entry("Info", "Upload", "done.txt", "Uploaded"));
         snapshot.failed.push(entry("Error", "Sync", "", "boom"));
-        clear_history(&mut snapshot);
-        assert_eq!(snapshot.activity.len(), 1);
-        assert_eq!(snapshot.activity[0].path, "big.bin");
-        assert!(snapshot.failed.is_empty());
+        clear_history_in(&dir, &mut snapshot);
+        let saved = read_history(&dir);
+        assert_eq!(saved.activity.len(), 1);
+        assert_eq!(saved.activity[0].path, "running.bin");
+        assert!(saved.failed.is_empty());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     fn change(path: &str, action: &str) -> ChangeEntry {

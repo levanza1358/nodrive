@@ -7,7 +7,15 @@ Get-Process -Name nodrive -ErrorAction SilentlyContinue | ForEach-Object {
     Stop-Process -Id $_.Id -Force
 }
 
+# Every build gets its own version so the installer upgrades cleanly instead of overwriting the
+# previous one with the same number. tauri.conf.json drives the three files that carry it.
+node (Join-Path $PSScriptRoot "bump-version.mjs") | Out-Host
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Push-Location (Join-Path $root "desktop-tauri")
+# Bundles from the previous version stay in target/release/bundle; without this the copy step
+# below would ship both versions side by side.
+Remove-Item (Join-Path $root "desktop-tauri\src-tauri\target\release\bundle") -Recurse -Force -ErrorAction SilentlyContinue
 try {
     $ErrorActionPreference = "Continue"
     & npm run tauri -- build 2>&1 | ForEach-Object { "$_" }

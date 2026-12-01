@@ -202,17 +202,25 @@ h2 { margin-bottom: 3px; font-size: 14px; }
 .section-title > span { display: grid; place-items: center; flex: 0 0 34px; height: 34px; border-radius: 8px; background: color-mix(in srgb, var(--blue) 9%, transparent); color: var(--blue); }
 .section-title h2 { font-size: 14px; }
 .danger-card .section-title > span { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
-.settings-card label:not(.switch-row) { display: block; margin: 14px 0 5px; color: var(--text-strong); font-size: 10px; font-weight: 700; }
-.settings-card input[type="url"], .settings-card input[type="text"], .settings-card input[type="password"], .settings-card input[type="number"], .settings-card textarea { width: 100%; min-height: 40px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-input); color: var(--text); font-size: 11px; transition: border-color .15s var(--ease), background-color .15s var(--ease); }
+.settings-card label:not(.switch-row), .setup-card label:not(.switch-row) { display: block; margin: 14px 0 5px; color: var(--text-strong); font-size: 10px; font-weight: 700; }
+.settings-card input[type="url"], .settings-card input[type="text"], .settings-card input[type="password"], .settings-card input[type="number"], .settings-card textarea, .setup-card input[type="url"], .setup-card input[type="text"], .setup-card input[type="password"] { width: 100%; min-height: 40px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-input); color: var(--text); font-size: 11px; transition: border-color .15s var(--ease), background-color .15s var(--ease); }
 .settings-card textarea { padding-block: 9px; resize: vertical; line-height: 1.45; }
-.settings-card input:hover, .settings-card textarea:hover { border-color: color-mix(in srgb, var(--blue) 30%, var(--border)); }
-.settings-card input:focus, .settings-card textarea:focus { border-color: var(--blue); background: var(--surface); }
+.settings-card input:hover, .settings-card textarea:hover, .setup-card input:hover { border-color: color-mix(in srgb, var(--blue) 30%, var(--border)); }
+.settings-card input:focus, .settings-card textarea:focus, .setup-card input:focus { border-color: var(--blue); background: var(--surface); }
 .field-help { margin: 5px 0 0; color: var(--muted); font-size: 9.5px; line-height: 1.5; }
 .password-field { position: relative; }
 .password-field input { padding-right: 42px !important; }
 .password-field button { position: absolute; right: 3px; top: 3px; width: 34px; height: 34px; border: 0; border-radius: 6px; background: transparent; color: var(--muted); }
 .password-field button:hover { color: var(--text); }
 .form-actions { display: flex; align-items: center; gap: 12px; margin-top: 18px; }
+/* First run replaces the whole shell: nothing behind it is usable until a folder is linked. */
+.setup-screen { display: grid; place-items: center; min-height: 100vh; padding: 32px 24px; }
+.setup-card { width: min(480px, 100%); padding: 26px 26px 24px; }
+.setup-card .brand { padding: 0 0 18px; }
+.setup-card h1 { margin-bottom: 6px; font-size: 22px; }
+.setup-folder-row { display: grid; grid-template-columns: 1fr auto; gap: 8px; }
+.setup-folder-row .button { min-height: 40px; }
+.setup-error { margin-top: 16px; padding: 10px 12px; border: 1px solid color-mix(in srgb, var(--danger) 30%, var(--border)); border-radius: 8px; background: color-mix(in srgb, var(--danger) 9%, var(--surface)); color: color-mix(in srgb, var(--danger) 76%, var(--text)); font-size: 11px; line-height: 1.5; }
 .test-result { color: var(--muted); font-size: 10px; }
 .test-result.success { color: var(--success); font-weight: 600; }
 .switch-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 14px; margin-top: 22px; cursor: pointer; }

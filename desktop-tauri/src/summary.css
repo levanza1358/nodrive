@@ -5,34 +5,45 @@
 /* The main window has a 720px floor; the panel is deliberately narrow. */
 body { min-width: 0; height: 100vh; overflow: hidden; background: var(--surface); }
 
-.summary { display: flex; flex-direction: column; height: 100vh; border: 1px solid var(--border); background: var(--surface); }
-.summary-head { display: flex; align-items: center; gap: 10px; padding: 14px 14px 10px; }
-.summary-brand { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: color-mix(in srgb, var(--blue) 11%, transparent); color: var(--blue); }
-.summary-brand svg { width: 16px; height: 16px; }
-.summary-head strong { display: block; font-size: 13px; letter-spacing: -.015em; }
-.summary-head p { margin: 2px 0 0; color: var(--muted); font-size: 10px; }
-.summary-head .text-button { margin-left: auto; }
-.summary-status { display: flex; align-items: center; gap: 9px; margin: 0 14px; padding: 9px 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
-.summary-status .status-dot { flex-shrink: 0; }
-.summary-status strong { font-size: 12px; }
+/* The window is frameless, so the panel draws the frame itself: an inset ring keeps all four
+   edges closed instead of leaving the top open. */
+.summary { display: flex; flex-direction: column; height: 100vh; background: var(--surface); box-shadow: inset 0 0 0 1px var(--border); }
 
-.summary-counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 10px 14px 0; }
-.summary-count { padding: 8px 9px; border: 1px solid var(--border); border-radius: 8px; }
-.summary-count small { display: block; color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
-.summary-count strong { display: block; margin-top: 3px; font-size: 15px; font-variant-numeric: tabular-nums; }
+.summary-head { display: flex; align-items: center; gap: 9px; padding: 12px 14px 0; }
+.summary-brand { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 8px; background: color-mix(in srgb, var(--blue) 11%, transparent); color: var(--blue); }
+.summary-brand svg { width: 15px; height: 15px; }
+.summary-name { flex: 1; min-width: 0; font-size: 12px; letter-spacing: -.01em; }
+
+/* The status line is the headline: it answers "is my stuff safe?" before anything else. */
+.summary-hero { padding: 12px 14px 0; }
+.summary-verdict { display: flex; align-items: center; gap: 10px; }
+.summary-verdict .status-dot { flex-shrink: 0; }
+.summary-verdict strong { font-size: 19px; font-weight: 700; letter-spacing: -.025em; }
+.summary-stamp { display: block; margin-top: 4px; padding-left: 18px; color: var(--muted); font-size: 11px; }
+
+/* One strip instead of three boxes: fewer frames, more room for the feed. */
+.summary-counts { display: grid; grid-template-columns: repeat(3, 1fr); margin: 13px 14px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
+.summary-count { padding: 7px 2px 8px; border-right: 1px solid var(--border); text-align: center; }
+.summary-count:last-child { border-right: 0; }
+.summary-count strong { display: block; font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.summary-count small { display: block; margin-top: 1px; color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
 .summary-count.error strong { color: var(--danger); }
 .summary-count.warning strong { color: var(--warning); }
 
-.summary-list { flex: 1; margin: 10px 14px 0; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
-.summary-row { display: flex; align-items: center; gap: 10px; padding: 7px 10px; border-bottom: 1px solid var(--border); }
+.summary-feed { display: flex; flex: 1; flex-direction: column; min-height: 0; padding: 13px 14px 0; }
+.summary-feed-title { margin: 0 0 6px; color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.summary-list { flex: 1; min-height: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
+.summary-row { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-bottom: 1px solid var(--border); }
 .summary-row:last-child { border-bottom: 0; }
+.summary-row .activity-icon { flex-shrink: 0; width: 24px; height: 24px; }
+.summary-row .activity-icon svg { width: 13px; height: 13px; }
 .summary-row.error .activity-icon { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
 .summary-row .summary-text { min-width: 0; }
 .summary-row strong { display: block; overflow: hidden; font-size: 11px; text-overflow: ellipsis; white-space: nowrap; }
 .summary-row span { display: block; overflow: hidden; margin-top: 1px; color: var(--muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
-.summary-empty { display: grid; place-items: center; gap: 3px; padding: 22px 12px; text-align: center; }
-.summary-empty strong { font-size: 12px; }
-.summary-empty span { color: var(--muted); font-size: 10px; }
+.summary-list .empty-state { min-height: 100%; padding: 16px; }
+.summary-list .empty-state > span { width: 30px; height: 30px; margin-bottom: 6px; }
+.summary-list .empty-state > span svg { width: 15px; height: 15px; }
 
 .summary-actions { padding: 12px 14px 14px; }
 .summary-actions .button { width: 100%; }

@@ -130,6 +130,8 @@ cocok. Skill di workspace ini ikut versioned bersama repo, jadi semua agent memb
 |---|---|---|
 | `senior-programmer` | Setiap perubahan/review kode, bug, refactor, tes, API, persistence, security, dan sync | **Wajib** untuk pekerjaan kode |
 | `anti-slop-ui-design` | Menulis, mengubah, atau mereview markup, style, interaksi, atau copy UI di `web/` dan `desktop-tauri/src/` | **Wajib** untuk setiap perubahan UI |
+| `ponytail` | Semua tugas kode: pilih perubahan terkecil yang benar-benar menyelesaikan tugas; dipakai saat user minta solusi paling sederhana/YAGNI | Disarankan |
+| `unslop` | Audit/redesign layar yang terlihat AI-generated (gradient ungu, glow, emoji label, copy teriak); dipakai setelah `anti-slop-ui-design` bila perlu arah desain baru | Opsional |
 
 Aturan pemakaian:
 
@@ -141,6 +143,10 @@ Aturan pemakaian:
 - Menambah skill baru: buat `.agents/skills/<nama>/SKILL.md` dengan frontmatter `name` + `description`
   yang menyebut *kapan* skill dipakai, lalu daftarkan di tabel ini.
 - Jangan menduplikasi isi skill ke dalam `rules.md`; `rules.md` tetap aturan gaya umum.
+- `unslop` butuh Playwright + Chromium (`npm install -D playwright && npx playwright install chromium`) hanya
+  untuk snapshot situs live atau story video; editing kode HTML/CSS tidak butuh keduanya.
+- `unslop` dilisensikan CC BY 4.0 — kredit Damir Sokolovsky ([@heydamir](https://x.com/heydamir)) harus tetap ada
+  di `SKILL.md` dan turunannya. `ponytail` MIT, sumber `DietrichGebert/ponytail`.
 
 ---
 

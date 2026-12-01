@@ -19,6 +19,10 @@ if ! pkg-config --exists webkit2gtk-4.1; then
     exit 1
 fi
 
+# Every build gets its own version so the package upgrades cleanly instead of overwriting the
+# previous one with the same number.
+node "$root/scripts/bump-version.mjs"
+
 cd "$root/desktop-tauri"
 [ -d node_modules ] || npm install
 # AppImage bundling needs FUSE and downloaded linuxdeploy helpers, so the script builds only the

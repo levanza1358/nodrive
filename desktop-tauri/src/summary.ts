@@ -55,23 +55,36 @@ const row = (item: Activity, failed: boolean) => {
   return `<div class="summary-row${failed ? " error" : ""}"><span class="activity-icon">${glyph}</span><div class="summary-text"><strong>${escapeHtml(item.path || item.message)}</strong><span>${escapeHtml(detail)}</span></div></div>`;
 };
 
+// A zero in red reads as an alarm, so the count only takes the status colour when it is not zero.
+const count = (label: string, value: number, tint = "") => {
+  const tone = value > 0 && tint ? ` ${tint}` : "";
+  return `<div class="summary-count${tone}"><strong>${value}</strong><small>${label}</small></div>`;
+};
+
 function render(value: Snapshot) {
   const label = value.status || (value.running ? "Syncing" : "Paused");
-  const rows = [...value.failed.map((item) => row(item, true)), ...value.activity.map((item) => row(item, false))].slice(0, 4);
+  const rows = [...value.failed.map((item) => row(item, true)), ...value.activity.map((item) => row(item, false))].slice(0, 3);
+  const empty = `<div class="empty-state"><span>${icon("check")}</span><h3>No transfers yet</h3><p>Uploads and downloads show up here.</p></div>`;
   root!.innerHTML = `
     <div class="summary">
       <header class="summary-head">
         <span class="summary-brand">${icon("activity")}</span>
-        <div><strong>NoDrive</strong><p>${escapeHtml(stamp(value))}</p></div>
+        <strong class="summary-name">NoDrive</strong>
         <button id="openButton" class="text-button" type="button">Open</button>
       </header>
-      <div class="summary-status"><span class="status-dot ${tone(value.status)}"></span><strong id="summaryStatus">${escapeHtml(label)}</strong></div>
-      <div class="summary-counts">
-        <div class="summary-count"><small>Activity</small><strong>${value.activity.length}</strong></div>
-        <div class="summary-count error"><small>Failed</small><strong>${value.failed.length}</strong></div>
-        <div class="summary-count warning"><small>Conflicts</small><strong>${value.conflicts.length}</strong></div>
+      <div class="summary-hero">
+        <div class="summary-verdict"><span class="status-dot ${tone(value.status)}"></span><strong id="summaryStatus" aria-live="polite">${escapeHtml(label)}</strong></div>
+        <span class="summary-stamp">${escapeHtml(stamp(value))}</span>
       </div>
-      <div class="summary-list">${rows.length ? rows.join("") : `<div class="summary-empty"><strong>No recent activity</strong><span>Transfers appear here as they happen.</span></div>`}</div>
+      <div class="summary-counts">
+        ${count("Activity", value.activity.length)}
+        ${count("Failed", value.failed.length, "error")}
+        ${count("Conflicts", value.conflicts.length, "warning")}
+      </div>
+      <section class="summary-feed">
+        <h2 class="summary-feed-title">Recent activity</h2>
+        <div class="summary-list">${rows.length ? rows.join("") : empty}</div>
+      </section>
       <div class="summary-actions">
         <button id="toggleButton" class="button ${value.running ? "secondary" : "primary"}" type="button">${value.running ? "Pause sync" : "Resume sync"}</button>
       </div>
@@ -94,7 +107,7 @@ async function initialize() {
   try {
     render(await invoke<Snapshot>("get_snapshot"));
   } catch {
-    root!.innerHTML = `<div class="summary"><div class="summary-empty"><strong>NoDrive is starting</strong><span>Sync status will appear in a moment.</span></div></div>`;
+    root!.innerHTML = `<div class="summary"><div class="empty-state"><span>${icon("clock")}</span><h3>NoDrive is starting</h3><p>Sync status will appear in a moment.</p></div></div>`;
   }
 }
 

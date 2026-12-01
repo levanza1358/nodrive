@@ -55,9 +55,9 @@ Build artifacts for the current platform:
 ./scripts/build-client-linux.sh
 ```
 
-It writes `dist/nodrive`, `dist/NoDrive_0.1.0_amd64.deb`, and
-`dist/NoDrive-0.1.0-1.x86_64.rpm`. AppImage is skipped because it needs FUSE and
-downloads `linuxdeploy` helpers at build time; install the deb or rpm instead.
+It writes `dist/nodrive` plus the `.deb` and `.rpm` packages for the current version.
+AppImage is skipped because it needs FUSE and downloads `linuxdeploy` helpers at
+build time; install the deb or rpm instead.
 
 | Platform | Saved password | Autostart | Open folder |
 |---|---|---|---|
@@ -81,11 +81,13 @@ All shipped artifacts land in one fixed location, `dist/` at the repository root
 | Artifact | File |
 |---|---|
 | Portable executable | `dist\NoDrive.exe` |
-| NSIS installer | `dist\NoDrive_0.1.0_x64-setup.exe` |
-| MSI installer | `dist\NoDrive_0.1.0_x64_en-US.msi` |
+| NSIS installer | `dist\NoDrive_<version>_x64-setup.exe` |
+| MSI installer | `dist\NoDrive_<version>_x64_en-US.msi` |
 
-The script stops running clients first, rebuilds, and clears `dist/` so it only
-ever contains the current build. `dist/` is Git-ignored.
+The script stops running clients first, bumps the patch version (see
+`scripts/bump-version.mjs`, which keeps `tauri.conf.json`, `package.json`, and
+`Cargo.toml` in step), rebuilds, and clears `dist/` so it only ever contains the
+current build. `dist/` is Git-ignored.
 
 Without a Windows machine, run the **Windows client** workflow
 (`.github/workflows/windows-client.yml`) from the Actions tab or push a `v*` tag.
@@ -215,6 +217,22 @@ npm run sign:windows
 ```
 
 Signing also accepts `NODRIVE_TIMESTAMP_URL` and requires `signtool.exe` plus a valid code-signing certificate. Release artifacts are written under `src-tauri\target\release` and its `bundle\nsis` and `bundle\msi` directories.
+
+## Uninstall removes everything
+
+The NSIS uninstaller (`NoDrive_<version>_x64-setup.exe`) deletes the install folder and
+`%LOCALAPPDATA%\NoDrive`, which holds `settings.json`, the saved password, `profiles\`, and the logs.
+Its final state is the same as a machine that never had the client, so a reinstall starts at
+first-run setup. The purge runs through `src-tauri/installer-hooks.nsh`
+(`bundle.windows.nsis.installerHooks`), because Tauri's stock template only clears
+`%LOCALAPPDATA%\com.nodrive.desktop`, a path this app never uses.
+
+Two things are deliberately kept:
+
+- an in-place upgrade (`/UPDATE`) skips the purge, so updating never loses the configuration;
+- your synchronized folder is untouched; files stay on this computer and on the server.
+
+The MSI does not run these hooks; use the NSIS installer if you want the uninstall to clear config.
 
 ## Local data
 
