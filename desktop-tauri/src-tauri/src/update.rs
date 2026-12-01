@@ -64,6 +64,7 @@ pub fn check() {
         }
     };
     if !newer(&release.tag_name, current) {
+        sync::log_line("Debug", "Update", "", format!("{current} is current"));
         return;
     }
     let version = release.tag_name.trim().trim_start_matches('v').to_string();
