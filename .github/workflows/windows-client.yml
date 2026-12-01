@@ -47,6 +47,19 @@ jobs:
             ForEach-Object { Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
           Get-ChildItem $out -File | Format-Table Name, Length, LastWriteTime
 
+      - name: Write checksums
+        shell: pwsh
+        run: |
+          $out = "..\dist"
+          if (Test-Path "$out/SHA256SUMS-windows.txt") { Remove-Item "$out/SHA256SUMS-windows.txt" }
+          Get-ChildItem $out -File |
+            Where-Object { $_.Name -eq 'NoDrive.exe' -or $_.Name -like '*-setup.exe' -or $_.Name -like '*.msi' } |
+            ForEach-Object {
+              $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
+              "$h  $($_.Name)" | Out-File -Append -Encoding ascii "$out/SHA256SUMS-windows.txt"
+            }
+          Get-Content "$out/SHA256SUMS-windows.txt"
+
       - uses: actions/upload-artifact@v4
         with:
           name: NoDrive-windows
@@ -54,6 +67,7 @@ jobs:
             dist/NoDrive.exe
             dist/*-setup.exe
             dist/*.msi
+            dist/SHA256SUMS-windows.txt
           if-no-files-found: error
 
       - name: Attach to release
@@ -65,3 +79,52 @@ jobs:
             dist/NoDrive.exe
             dist/*-setup.exe
             dist/*.msi
+            dist/SHA256SUMS-windows.txt
+
+  server-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+
+      - name: Build server binary
+        run: |
+          cd server
+          CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} \
+            go build -trimpath -ldflags "-s -w" -o ../dist/linux-${{ matrix.arch }}/nodrive-server .
+
+      - name: Package
+        run: |
+          cd dist/linux-${{ matrix.arch }}
+          cp -a ../../web .
+          tar czf "../nodrive-server-linux-${{ matrix.arch }}.tar.gz" nodrive-server web
+          cd ..
+          sha256sum nodrive-server-linux-${{ matrix.arch }}.tar.gz \
+            > "nodrive-server-linux-${{ matrix.arch }}.tar.gz.sha256"
+          # install.sh expects a plain binary when NODRIVE_BINARY_URL is set
+          cp linux-${{ matrix.arch }}/nodrive-server "nodrive-server-linux-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NoDrive-server-${{ matrix.arch }}
+          path: |
+            dist/nodrive-server-linux-${{ matrix.arch }}
+            dist/nodrive-server-linux-${{ matrix.arch }}.tar.gz
+            dist/nodrive-server-linux-${{ matrix.arch }}.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Attach to release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            dist/nodrive-server-linux-${{ matrix.arch }}
+            dist/nodrive-server-linux-${{ matrix.arch }}.tar.gz
+            dist/nodrive-server-linux-${{ matrix.arch }}.tar.gz.sha256
