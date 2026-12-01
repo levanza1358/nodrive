@@ -613,6 +613,17 @@ fn write_history(dir: &Path, history: &History) {
     }
 }
 
+// upload_version picks the precondition for an upload. A change-feed row is the freshest version
+// the server reported; without one the file was edited locally, so the version this device last
+// synchronized is what the server still holds. Sending neither makes the upload a create request
+// that the server rejects for a path it already has.
+fn upload_version<'a>(row: Option<&'a ChangeEntry>, b: Option<&'a Baseline>) -> Option<&'a str> {
+    match row {
+        Some(c) => Some(c.version.as_str()),
+        None => b.filter(|b| has_remote_content(b)).map(|b| b.version.as_str()),
+    }
+}
+
 fn deleted_on_server(changes: &[ChangeEntry], key: &str) -> bool {
     changes
         .iter()
@@ -1260,6 +1271,22 @@ fn file_endpoint(base: &str, path: &str) -> String {
     )
 }
 
+// remote_version asks the server which version of a path it currently holds. The version arrives in
+// the ETag; only one byte of the body is requested because the content itself is not needed.
+fn remote_version(c: &Client, a: &str, s: &Settings, p: &str) -> Option<String> {
+    let response = c
+        .get(file_endpoint(&s.server_url, p))
+        .header(AUTHORIZATION, a)
+        .header(RANGE, "bytes=0-0")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let tag = response.headers().get(ETAG)?.to_str().ok()?;
+    Some(tag.trim_matches('"').to_string())
+}
+
 pub fn validate(settings: &Settings) -> Result<(), String> {
     let url = reqwest::Url::parse(&settings.server_url)
         .map_err(|_| "Server URL is invalid".to_string())?;
@@ -1873,22 +1900,64 @@ fn incremental_reconcile(
             }
         }
         if upload_needed && !r_deleted {
-            let version = r_opt.map(|c| c.version.as_str());
-            if let Err(error) = upload(client, auth, settings, root, p, h, version, &mut state, key, shared, app, &limiter) {
-                if !is_precondition_failed(&error) {
-                    return Err(error);
+            // The change feed only carries changes made elsewhere. A file edited on this device has
+            // no row here, so sending no version makes the upload a create request that always
+            // fails with 412 because the path already exists. The version this device last
+            // synchronized is the one the server still holds.
+            let version = upload_version(r_opt, state.baseline.get(key)).map(str::to_string);
+            let rejected = match upload(
+                client, auth, settings, root, p, h, version.as_deref(), &mut state, key, shared,
+                app, &limiter,
+            ) {
+                Ok(()) => false,
+                Err(error) if is_precondition_failed(&error) => true,
+                Err(error) => return Err(error),
+            };
+            if !rejected {
+                continue;
+            }
+            if let Some(r) = r_opt {
+                conflict(root, p, shared, app)?;
+                let remote = Remote {
+                    version: r.version.clone(),
+                    hash: r.hash.clone(),
+                    size: -1,
+                    deleted: false,
+                    is_directory: r.is_directory,
+                };
+                download(client, auth, settings, root, &r.path, &remote, &mut state, key, shared, app, &limiter)?;
+                continue;
+            }
+            // No row explains the rejection: the baseline version is behind the server. Ask for the
+            // current version and send once more, so the edit is not dropped silently and retried
+            // unchanged every cycle.
+            match remote_version(client, auth, settings, p) {
+                Some(current) if Some(current.as_str()) != version.as_deref() => {
+                    log_line("Info", "Upload", p, format!("Retrying with server version {current}"));
+                    match upload(
+                        client, auth, settings, root, p, h, Some(&current), &mut state, key,
+                        shared, app, &limiter,
+                    ) {
+                        Ok(()) => {}
+                        Err(error) if is_precondition_failed(&error) => push(
+                            shared,
+                            app,
+                            "Warning",
+                            "Upload",
+                            p,
+                            "Server rejected the upload again; retrying next cycle",
+                        ),
+                        Err(error) => return Err(error),
+                    }
                 }
-                if let Some(r) = r_opt {
-                    conflict(root, p, shared, app)?;
-                    let remote = Remote {
-                        version: r.version.clone(),
-                        hash: r.hash.clone(),
-                        size: -1,
-                        deleted: false,
-                        is_directory: r.is_directory,
-                    };
-                    download(client, auth, settings, root, &r.path, &remote, &mut state, key, shared, app, &limiter)?;
-                }
+                _ => push(
+                    shared,
+                    app,
+                    "Warning",
+                    "Upload",
+                    p,
+                    "Server rejected the upload; retrying next cycle",
+                ),
             }
         }
     }
@@ -3100,6 +3169,22 @@ mod tests {
         assert_eq!(saved.activity[0].path, "running.bin");
         assert!(saved.failed.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edited_file_uploads_with_the_version_it_last_synced() {
+        // A content edit made on this device has no change-feed row. Sending no version made the
+        // upload a create request, which the server always rejects for an existing path, so the
+        // edit never reached it.
+        let synced = baseline("abc", "7", "a.txt");
+        assert_eq!(upload_version(None, Some(&synced)), Some("7"));
+        // A server tombstone carries no content, so there is nothing to match against.
+        let tombstone = baseline("", "9", "a.txt");
+        assert_eq!(upload_version(None, Some(&tombstone)), None);
+        assert_eq!(upload_version(None, None), None);
+        // A reported change wins over the baseline: it is the newer of the two.
+        let row = change("a.txt", "upload");
+        assert_eq!(upload_version(Some(&row), Some(&synced)), Some("9"));
     }
 
     fn change(path: &str, action: &str) -> ChangeEntry {
