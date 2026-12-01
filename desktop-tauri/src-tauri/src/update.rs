@@ -136,27 +136,35 @@ fn install(release: &Release, version: &str) -> Result<(), String> {
     // must never leave the user with no client running. `timeout` is not used here on purpose: it
     // needs a console and fails when the wrapper is detached, which pops an error window.
     let app = std::env::current_exe().map_err(|e| e.to_string())?;
-    let script = format!(
-        "start \"\" /wait \"{}\" /S /UPDATE & start \"\" \"{}\"",
-        exe.display(),
-        app.display()
-    );
-    spawn_wrapper(&script)?;
+    spawn_wrapper(&exe, &app, &dir)?;
     sync::log_line("Info", "Update", "", "installer started, exiting".to_string());
     std::process::exit(0);
 }
 
-// spawn_wrapper hands the installer-and-relaunch chain to cmd and leaves it behind. It is windowless:
-// a visible console during an update would look like a crash.
-fn spawn_wrapper(script: &str) -> Result<(), String> {
-    let mut command = Command::new("cmd");
-    command.arg("/C").arg(script);
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    command
+// spawn_wrapper writes a .cmd next to the installer and runs it detached. A .cmd file is used
+// instead of a quoted `/C` one-liner because the quoting breaks once paths reach the installer, and
+// `start` is not used at all: it needs a console, which a detached parent does not have.
+#[cfg(windows)]
+fn spawn_wrapper(exe: &Path, app: &Path, dir: &Path) -> Result<(), String> {
+    let script = dir.join("update.cmd");
+    let body = format!(
+        "@echo off\r\n\
+         \"{}\" /S /UPDATE\r\n\
+         start \"\" \"{}\"\r\n",
+        exe.display(),
+        app.display()
+    );
+    fs::write(&script, body).map_err(|e| format!("cannot write the update script: {e}"))?;
+    Command::new(&script)
+        .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .map(|_| ())
         .map_err(|e| format!("cannot start installer: {e}"))
+}
+
+#[cfg(not(windows))]
+fn spawn_wrapper(_exe: &Path, _app: &Path, _dir: &Path) -> Result<(), String> {
+    Err("auto-update is Windows only".to_string())
 }
 
 fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset, String> {
@@ -182,7 +190,11 @@ fn staging_dir() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
-            if entry.path().extension().is_some_and(|x| x == "exe") {
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|x| x == "exe" || x == "cmd")
+            {
                 let _ = fs::remove_file(entry.path());
             }
         }
