@@ -3,6 +3,9 @@ import { listen } from "@tauri-apps/api/event";
 import "./summary.css";
 import { icon } from "./assets/icons";
 
+// The summary window is a Tauri window, not a document: no Save or Print menu on right-click.
+document.addEventListener("contextmenu", (event) => event.preventDefault());
+
 type Activity = {
   time: string;
   level: string;

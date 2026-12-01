@@ -5,6 +5,10 @@ import "./styles.css";
 import logo from "./assets/logo.png";
 import { icon } from "./assets/icons";
 
+// The webview's own menu (Save, Reload, Save as, Print) was put there for a browser page, not for
+// an application window: right-click must not offer to save or print the app's UI.
+document.addEventListener("contextmenu", (event) => event.preventDefault());
+
 type Activity = {
   time: string;
   level: string;
