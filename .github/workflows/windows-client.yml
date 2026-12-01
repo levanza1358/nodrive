@@ -95,20 +95,22 @@ jobs:
 
       - name: Build server binary
         run: |
+          mkdir -p ../dist/linux-${{ matrix.arch }}
           cd server
           CGO_ENABLED=0 GOOS=linux GOARCH=${{ matrix.arch }} \
             go build -trimpath -ldflags "-s -w" -o ../dist/linux-${{ matrix.arch }}/nodrive-server .
+          ls -l ../dist/linux-${{ matrix.arch }}/nodrive-server
 
       - name: Package
         run: |
-          cd dist/linux-${{ matrix.arch }}
-          cp -a ../../web .
-          tar czf "../nodrive-server-linux-${{ matrix.arch }}.tar.gz" nodrive-server web
-          cd ..
-          sha256sum nodrive-server-linux-${{ matrix.arch }}.tar.gz \
+          cd dist
+          cp -a ../web "linux-${{ matrix.arch }}/web"
+          tar -C "linux-${{ matrix.arch }}" -czf "nodrive-server-linux-${{ matrix.arch }}.tar.gz" nodrive-server web
+          sha256sum "nodrive-server-linux-${{ matrix.arch }}.tar.gz" \
             > "nodrive-server-linux-${{ matrix.arch }}.tar.gz.sha256"
-          # install.sh expects a plain binary when NODRIVE_BINARY_URL is set
-          cp linux-${{ matrix.arch }}/nodrive-server "nodrive-server-linux-${{ matrix.arch }}"
+          # install.sh takes a plain binary when NODRIVE_BINARY_URL is set
+          cp "linux-${{ matrix.arch }}/nodrive-server" "nodrive-server-linux-${{ matrix.arch }}"
+          ls -l nodrive-server-linux-${{ matrix.arch }}*
 
       - uses: actions/upload-artifact@v4
         with:
