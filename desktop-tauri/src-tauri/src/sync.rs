@@ -70,6 +70,11 @@ pub struct Snapshot {
     // shown instead of a vague "last sync" so a user can see how far this device actually got.
     #[serde(default)]
     pub checkpoint: Option<Checkpoint>,
+    // delete_blocked is the reason no server deletion may be sent yet, empty when nothing is
+    // blocked. The tray cannot show a folder that was emptied by accident, so the main window
+    // needs this to offer an explicit confirmation instead of an unexplained refusal in the log.
+    #[serde(default)]
+    pub delete_blocked: String,
     // needs_setup is true only until settings.json exists. The defaults for server and folder are
     // plausible enough that nothing else can tell a fresh install from a configured one.
     pub needs_setup: bool,
@@ -113,6 +118,11 @@ struct SyncState {
     // device has actually caught up instead of only "last sync at ...".
     #[serde(default)]
     checkpoint: Option<Checkpoint>,
+    // confirmed_empty is set only when the user confirms an intentionally emptied folder. An empty
+    // folder with tracked files is normally read as an unmounted drive; this is the one case where
+    // the server copies may follow the local ones. The cycle that uses it clears it again.
+    #[serde(default)]
+    confirmed_empty: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -410,6 +420,35 @@ pub fn reset_to_factory() -> Result<(), String> {
     Ok(())
 }
 
+// confirm_empty_folder is the user's answer to the empty-folder guard: the folder really was
+// emptied here, so the next cycle may mirror those deletions to the server. Recorded in the state
+// file so it survives a restart before that cycle runs.
+pub fn confirm_empty_folder(settings: &Settings) -> Result<(), String> {
+    let mut state = load_state(settings)?;
+    state.confirmed_empty = true;
+    save_state(settings, &state)
+}
+
+// delete_blocked reads the saved state and answers the same question the cycle asks, so the window
+// can show a confirmation exactly when the guard is what is holding deletions back.
+fn delete_blocked(settings: &Settings) -> String {
+    let Ok(state) = load_state(settings) else {
+        return String::new();
+    };
+    if state.confirmed_empty || state.baseline.is_empty() {
+        return String::new();
+    }
+    let Ok(root) = fs::canonicalize(&settings.sync_folder) else {
+        return String::new();
+    };
+    let scan = scan_folder(settings, &root);
+    // An unreadable folder is not something a confirmation can fix, so it stays a log entry only.
+    if !scan.failed.is_empty() || !scan.files.is_empty() {
+        return String::new();
+    }
+    delete_refusal(&scan, state.baseline.len(), false).unwrap_or_default()
+}
+
 pub fn load() -> Runtime {
     let settings = fs::read(settings_path())
         .ok()
@@ -419,6 +458,7 @@ pub fn load() -> Runtime {
     let running = !password.is_empty();
     let mut history = load_history(&settings);
     let checkpoint = load_state(&settings).ok().and_then(|state| state.checkpoint);
+    let delete_blocked = delete_blocked(&settings);
     if let Some(last) = history.activity.first() {
         history.last_sync = Some(last.time.clone());
     }
@@ -434,6 +474,7 @@ pub fn load() -> Runtime {
             failed: history.failed,
             conflicts: history.conflicts,
             checkpoint,
+            delete_blocked,
             needs_setup: !settings_path().exists(),
         },
         password,
@@ -1032,14 +1073,14 @@ struct DeleteAllowance {
 
 // None means "safe to mirror local deletions"; Some is why not. Kept separate from the logging so
 // the rule itself is testable without a running app.
-fn delete_refusal(scan: &Scan, tracked: usize) -> Option<String> {
+fn delete_refusal(scan: &Scan, tracked: usize, confirmed_empty: bool) -> Option<String> {
     if let Some((path, error)) = scan.failed.first() {
         return Some(format!(
             "Not deleting anything on the server: {} folder(s) could not be read, e.g. {path}: {error}",
             scan.failed.len()
         ));
     }
-    if scan.files.is_empty() && tracked > 0 {
+    if !confirmed_empty && scan.files.is_empty() && tracked > 0 {
         return Some(format!(
             "Not deleting anything on the server: the sync folder is empty but {tracked} file(s) are tracked. Is the folder mounted?"
         ));
@@ -1048,9 +1089,9 @@ fn delete_refusal(scan: &Scan, tracked: usize) -> Option<String> {
 }
 
 impl DeleteAllowance {
-    fn new(scan: &Scan, tracked: usize) -> Self {
+    fn new(scan: &Scan, tracked: usize, confirmed_empty: bool) -> Self {
         DeleteAllowance {
-            blocked: delete_refusal(scan, tracked).is_some(),
+            blocked: delete_refusal(scan, tracked, confirmed_empty).is_some(),
             left: DELETE_BUDGET,
         }
     }
@@ -1073,14 +1114,15 @@ impl DeleteAllowance {
 fn deletes_for(
     scan: &Scan,
     tracked: usize,
+    confirmed_empty: bool,
     shared: &Shared,
     app: &AppHandle,
 ) -> DeleteAllowance {
-    if let Some(message) = delete_refusal(scan, tracked) {
+    if let Some(message) = delete_refusal(scan, tracked, confirmed_empty) {
         let path = scan.failed.first().map(|f| f.0.as_str()).unwrap_or_default();
         push(shared, app, "Error", "Sync", path, message);
     }
-    DeleteAllowance::new(scan, tracked)
+    DeleteAllowance::new(scan, tracked, confirmed_empty)
 }
 
 fn take_deletion(deletes: &mut DeleteAllowance, shared: &Shared, app: &AppHandle, path: &str) -> bool {
@@ -1530,7 +1572,11 @@ fn full_reconcile(
         .filter(|path| is_included(settings, path))
         .map(|x| (x.clone(), ()))
         .collect();
-    let mut deletes = deletes_for(&scan, state.baseline.len(), shared, app);
+    let confirmed_empty = state.confirmed_empty;
+    if scan.failed.is_empty() {
+        state.confirmed_empty = false;
+    }
+    let mut deletes = deletes_for(&scan, state.baseline.len(), confirmed_empty, shared, app);
     for key in keys.keys() {
         let l = local.get(key).cloned();
         let r = remote.get(key).cloned();
@@ -1699,6 +1745,9 @@ fn full_reconcile(
             change_id: manifest.change_id.clone(),
             full: true,
         });
+        // The guard has been answered for this cycle, so the confirmation banner must stop saying
+        // deletion is on hold.
+        rt.snapshot.delete_blocked = delete_blocked(settings);
         save_history(&rt.snapshot);
         let _ = app.emit("state-changed", rt.snapshot.clone());
     }
@@ -2001,7 +2050,11 @@ fn incremental_reconcile(
         }
     }
     // Detect locally deleted files
-    let mut deletes = deletes_for(&scan, state.baseline.len(), shared, app);
+    let confirmed_empty = state.confirmed_empty;
+    if scan.failed.is_empty() {
+        state.confirmed_empty = false;
+    }
+    let mut deletes = deletes_for(&scan, state.baseline.len(), confirmed_empty, shared, app);
     let to_remove: Vec<String> = state.baseline.keys()
         .filter(|k| !local.contains_key(*k) && !scan.unreadable.contains_key(*k) && is_included(settings, k))
         .cloned()
@@ -2052,6 +2105,7 @@ fn incremental_reconcile(
             change_id: changes_resp.change_id.clone(),
             full: false,
         });
+        rt.snapshot.delete_blocked = delete_blocked(settings);
         save_history(&rt.snapshot);
         let _ = app.emit("state-changed", rt.snapshot.clone());
     }
@@ -2911,25 +2965,37 @@ mod tests {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         scan.failed.push(("SURAT KELUAR".into(), "denied".into()));
-        assert!(delete_refusal(&scan, 1).is_some());
-        assert!(DeleteAllowance::new(&scan, 1).blocked);
+        assert!(delete_refusal(&scan, 1, false).is_some());
+        assert!(DeleteAllowance::new(&scan, 1, false).blocked);
     }
 
     // An empty folder with tracked files is the unmounted-drive case, not a user cleanup.
     #[test]
     fn an_empty_folder_with_a_baseline_blocks_server_deletion() {
         let scan = Scan::default();
-        assert!(delete_refusal(&scan, 3).is_some());
+        assert!(delete_refusal(&scan, 3, false).is_some());
         // Nothing tracked means nothing to delete, so an empty folder is fine.
-        assert!(delete_refusal(&scan, 0).is_none());
+        assert!(delete_refusal(&scan, 0, false).is_none());
+    }
+
+    // The user confirmed the emptied folder, so the tracked files may follow it on the server.
+    #[test]
+    fn a_confirmed_empty_folder_permits_deletion() {
+        let scan = Scan::default();
+        assert!(delete_refusal(&scan, 3, true).is_none());
+        // Confirmation never overrides an unreadable folder: that is not a user cleanup.
+        let mut broken = Scan::default();
+        broken.failed.push(("QUOTATION".into(), "denied".into()));
+        assert!(delete_refusal(&broken, 3, true).is_some());
+        assert!(DeleteAllowance::new(&broken, 3, true).blocked);
     }
 
     #[test]
     fn a_complete_scan_permits_deletion() {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
-        assert!(delete_refusal(&scan, 1).is_none());
-        assert!(!DeleteAllowance::new(&scan, 1).blocked);
+        assert!(delete_refusal(&scan, 1, false).is_none());
+        assert!(!DeleteAllowance::new(&scan, 1, false).blocked);
     }
 
     #[test]
@@ -2938,7 +3004,7 @@ mod tests {
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         scan.unreadable.insert("lock.docx".into(), "in use".into());
         // Nothing failed to list, so deletions elsewhere still proceed.
-        assert!(delete_refusal(&scan, 2).is_none());
+        assert!(delete_refusal(&scan, 2, false).is_none());
         assert!(scan.unreadable.contains_key("lock.docx"));
     }
 
@@ -2946,7 +3012,7 @@ mod tests {
     fn deletion_budget_defers_the_rest() {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
-        let mut deletes = DeleteAllowance::new(&scan, 1);
+        let mut deletes = DeleteAllowance::new(&scan, 1, false);
         for _ in 0..DELETE_BUDGET {
             assert!(deletes.allow().is_none());
         }
@@ -2957,7 +3023,7 @@ mod tests {
     fn a_blocked_cycle_allows_no_deletions() {
         let mut scan = Scan::default();
         scan.failed.push(("QUOTATION".into(), "denied".into()));
-        let mut deletes = DeleteAllowance::new(&scan, 5);
+        let mut deletes = DeleteAllowance::new(&scan, 5, false);
         assert!(deletes.allow().is_some());
     }
 
@@ -3215,6 +3281,7 @@ mod tests {
             failed: vec![],
             conflicts: vec![],
             checkpoint: None,
+            delete_blocked: String::new(),
             needs_setup: false,
         };
         let mut running = entry("Info", "Download", "running.bin", "running.bin");

@@ -49,6 +49,7 @@ type Snapshot = {
   conflicts: Activity[];
   checkpoint: Checkpoint | null;
   needs_setup: boolean;
+  delete_blocked: string;
 };
 
 type BuildInfo = {
@@ -98,6 +99,7 @@ root.innerHTML = `
 
     <main class="main">
       <div id="globalAlert" class="alert hidden" role="alert"><span id="alertText"></span><button id="dismissAlert" class="ico" aria-label="Dismiss message">${icon("close")}</button></div>
+      <div id="deleteBanner" class="info-banner hidden"><span class="ico">${icon("alert")}</span><p><strong>Server deletions are on hold.</strong> <span id="deleteBannerText"></span> <button id="confirmDeleteButton" class="text-button danger" type="button">Delete on the server too</button></p></div>
 
       <section class="page active" data-view="overview">
         <header class="page-header">
@@ -314,6 +316,8 @@ function render(value: Snapshot) {
   element("lastSync").textContent = checkpointLabel(value);
   element("heroPulse").classList.toggle("hidden", tone !== "syncing");
   element("retryButton").classList.toggle("hidden", tone !== "error");
+  element("deleteBanner").classList.toggle("hidden", !value.delete_blocked);
+  element("deleteBannerText").textContent = value.delete_blocked;
 
   const syncButton = element<HTMLButtonElement>("syncButton");
   syncButton.disabled = saving;
@@ -575,7 +579,29 @@ element("setupShowPassword").addEventListener("click", () => {
   element("setupShowPassword").innerHTML = icon(input.type === "password" ? "eye" : "eyeOff");
   element("setupShowPassword").setAttribute("aria-label", input.type === "password" ? "Show password" : "Hide password");
 });
+// Deleting on the server is recoverable from the Recycle bin, but it is still a mass deletion the
+// user asked for, so the first click only arms the button.
+let confirmDeleteArmed = false;
+
+function applyConfirmDeleteArm() {
+  const button = element<HTMLButtonElement>("confirmDeleteButton");
+  button.textContent = confirmDeleteArmed ? "Click again to confirm" : "Delete on the server too";
+}
+
+async function confirmEmptyFolder() {
+  if (!confirmDeleteArmed) {
+    confirmDeleteArmed = true;
+    applyConfirmDeleteArm();
+    window.setTimeout(() => { confirmDeleteArmed = false; applyConfirmDeleteArm(); }, 5000);
+    return;
+  }
+  confirmDeleteArmed = false;
+  applyConfirmDeleteArm();
+  await run(async () => { render(await invoke<Snapshot>("confirm_empty_folder")); toast("Server deletions will follow in the next sync"); }, "Could not confirm the empty folder");
+}
+
 element("retryButton").addEventListener("click", retrySync);
+element("confirmDeleteButton").addEventListener("click", confirmEmptyFolder);
 element("activityRetryButton").addEventListener("click", retrySync);
 element("clearActivityButton").addEventListener("click", clearActivity);
 element("resetClientButton").addEventListener("click", resetClient);
