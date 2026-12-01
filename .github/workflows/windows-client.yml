@@ -59,7 +59,7 @@ jobs:
             Where-Object { $_.Name -eq 'NoDrive.exe' -or $_.Name -like '*-setup.exe' -or $_.Name -like '*.msi' } |
             ForEach-Object {
               $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
-              "$h  $($_.Name)" | Out-File -Append -Encoding ascii "$out/SHA256SUMS-windows.txt"
+              "$h  $($_.Name)" | Out-File -Append -Encoding utf8NoBOM "$out/SHA256SUMS-windows.txt"
             }
           Get-Content "$out/SHA256SUMS-windows.txt"
 
@@ -77,7 +77,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: false
           files: |
             dist/NoDrive.exe
             dist/*-setup.exe
@@ -128,7 +128,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          draft: true
+          draft: false
           files: |
             dist/nodrive-server-linux-${{ matrix.arch }}
             dist/nodrive-server-linux-${{ matrix.arch }}.tar.gz
