@@ -124,9 +124,17 @@ fn install(release: &Release, version: &str) -> Result<(), String> {
     sync::log_line("Info", "Update", "", format!("downloaded and verified {version}"));
     // /UPDATE keeps the settings and the stored password; /S makes it silent. The child is left to
     // run on its own: it has to outlive this process, since the executable it replaces is ours.
-    Command::new(&exe)
-        .arg("/S")
-        .arg("/UPDATE")
+    // A silent install does not start the app, so the chain ends by launching it again: an update
+    // must never leave the user with no client running.
+    let app = std::env::current_exe().map_err(|e| e.to_string())?;
+    let script = format!(
+        "timeout /t 3 /nobreak >nul & start \"\" /wait \"{}\" /S /UPDATE & start \"\" \"{}\"",
+        exe.display(),
+        app.display()
+    );
+    Command::new("cmd")
+        .arg("/C")
+        .arg(script)
         .spawn()
         .map_err(|e| format!("cannot start installer: {e}"))?;
     sync::log_line("Info", "Update", "", "installer started, exiting".to_string());
