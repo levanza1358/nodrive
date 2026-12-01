@@ -222,7 +222,7 @@ curl -s http://127.0.0.1:1325/api/config
 
 ## Desktop client
 
-Installer Windows di halaman **Releases**:
+Installer Windows di halaman **[Releases](https://github.com/levanza1358/nodrive/releases)** (v0.1.0):
 
 | File | Isi |
 | --- | --- |
