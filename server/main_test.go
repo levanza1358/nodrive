@@ -1494,6 +1494,70 @@ func TestSharePasswordExpiryLimitAndPersistence(t *testing.T) {
 	}
 }
 
+func TestFolderRenamePublishesChildRows(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/box/sub/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	request(s, "PUT", "/api/v1/files/box/a.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Directories["box"].Version
+	s.mu.Lock()
+	cursor := s.meta.NextID
+	s.mu.Unlock()
+	w := call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"box","to":"crate","version":"`+version+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("folder rename failed: %d %s", w.Code, w.Body.String())
+	}
+
+	var resp struct {
+		Changes []change `json:"changes"`
+	}
+	feed := httptest.NewRecorder()
+	s.changesV1(feed, httptest.NewRequest("GET", "/api/v1/changes?after="+strconv.FormatInt(cursor, 10), nil))
+	if err := json.Unmarshal(feed.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+
+	// A client that already had `box` only applies rows past its cursor, so the moved children must
+	// be announced. Without these rows it keeps them under the old prefix forever while the server
+	// reports the new one.
+	seen := map[string]string{}
+	for _, c := range resp.Changes {
+		if c.Action == "rename" {
+			seen[c.Path] = c.From
+		}
+	}
+	for path, from := range map[string]string{
+		"crate/a.txt":     "box/a.txt",
+		"crate/sub":       "box/sub",
+		"crate/sub/a.txt": "box/sub/a.txt",
+	} {
+		if seen[path] != from {
+			t.Fatalf("missing rename row %q from %q: %v", path, from, seen)
+		}
+	}
+	// The destination folder has exactly one mkdir row; a rename row onto itself would ask the
+	// client to move a source that no longer exists.
+	for _, c := range resp.Changes {
+		if c.Action == "rename" && c.Path == "crate" {
+			t.Fatal("destination folder must not appear as its own rename source")
+		}
+	}
+	// Directories must arrive before the files inside them so each destination exists first.
+	firstFile, lastDir := -1, -1
+	for i, c := range resp.Changes {
+		if c.Action != "rename" {
+			continue
+		}
+		if c.IsDirectory {
+			lastDir = i
+		} else if firstFile < 0 {
+			firstFile = i
+		}
+	}
+	if lastDir > firstFile {
+		t.Fatalf("file row precedes a directory row: dirs end at %d, files start at %d", lastDir, firstFile)
+	}
+}
+
 func TestChangesReportTruncatedFeed(t *testing.T) {
 	s, _, _ := testServer(t)
 	for _, name := range []string{"a.txt", "b.txt", "c.txt"} {

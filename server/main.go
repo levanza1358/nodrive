@@ -180,9 +180,11 @@ func main() {
 		Addr:              addr,
 		Handler:           s.routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      2 * time.Minute,
-		IdleTimeout:       2 * time.Minute,
+		ReadTimeout:       5 * time.Minute,
+		// Uploads arrive in 1 MiB chunks, so the read budget above only has to cover one chunk;
+		// the write budget has to cover a whole download on a slow link, which two minutes did not.
+		WriteTimeout: 15 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
 	}
 	log.Fatal(httpServer.ListenAndServe())
 }
@@ -376,6 +378,9 @@ func getenv(k, f string) string {
 }
 func (s *server) saveMeta() error { s.mu.Lock(); defer s.mu.Unlock(); return s.saveMetaUnlocked() }
 func (s *server) saveMetaUnlocked() error {
+	// Bound the log on every write, not just at startup: a long-running server otherwise grows
+	// state.json without limit and the oldest rows a client still needs get pushed out.
+	s.pruneMetaUnlocked()
 	b, e := json.MarshalIndent(s.meta, "", "  ")
 	if e != nil {
 		return e
@@ -637,8 +642,14 @@ func clientIP(r *http.Request) string {
 		host = r.RemoteAddr
 	}
 	if isLoopback(host) {
-		if forwarded := strings.TrimSpace(strings.Split(r.Header.Get("X-Forwarded-For"), ",")[0]); net.ParseIP(forwarded) != nil {
-			return forwarded
+		// Behind a local reverse proxy the hop list ends with the address that proxy appended, so the
+		// last entry is the one it vouches for. Taking the first let a client prepend its own value
+		// and get a fresh login budget on every request.
+		parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+		for i := len(parts) - 1; i >= 0; i-- {
+			if forwarded := strings.TrimSpace(parts[i]); net.ParseIP(forwarded) != nil {
+				return forwarded
+			}
 		}
 	}
 	return host
@@ -1321,7 +1332,7 @@ func (s *server) changesV1(w http.ResponseWriter, r *http.Request) {
 	if len(s.meta.Changes) > 0 {
 		oldest, _ = strconv.ParseInt(s.meta.Changes[0].ID, 10, 64)
 	}
-	truncated := after < oldest && after < current
+	truncated := after+1 < oldest && after < current
 	if len(s.meta.Changes) == 0 {
 		truncated = after < current
 	}
@@ -1723,10 +1734,6 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			errorJSON(w, 500, "storage_error", "cannot create destination directory")
 			return
 		}
-		if e := s.archiveUnlocked(from, fromPhysical, old); e != nil {
-			errorJSON(w, 500, "storage_error", "cannot preserve version")
-			return
-		}
 		if e := os.Rename(fromPhysical, toPhysical); e != nil {
 			errorJSON(w, 500, "rename_failed", "cannot rename file")
 			return
@@ -1740,6 +1747,13 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 		if e != nil {
 			errorJSON(w, 500, "storage_error", "cannot persist rename")
 			return
+		}
+		// The bytes were only moved, not replaced, so the history belongs to the new name. Leaving
+		// it under the old path would orphan every blob: the tombstone is neither recycled nor
+		// explicit, so the trash purge never reclaims them.
+		if versions, ok := s.meta.Versions[from]; ok {
+			delete(s.meta.Versions, from)
+			s.meta.Versions[to] = versions
 		}
 		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": deleted.Version, "version": created.Version, "hash": old.Hash})
 		return
@@ -1775,16 +1789,59 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			delete(s.meta.Directories, path)
 		}
 	}
+	// The version history moves with the bytes, or every archived blob strands under a path that
+	// no longer exists.
+	rekey(s.meta.Versions, from, to)
 	// Mark old directory as deleted, create new one
 	s.meta.NextID++
 	delVer := strconv.FormatInt(s.meta.NextID, 10)
-	s.meta.Directories[from] = directoryState{Version: delVer, Deleted: true, ModifiedAt: time.Now().UTC()}
-	s.meta.Changes = append(s.meta.Changes, change{ID: delVer, Path: from, Action: "delete", Version: delVer, IsDirectory: true, Timestamp: time.Now().UTC()})
+	now := time.Now().UTC()
+	s.meta.Directories[from] = directoryState{Version: delVer, Deleted: true, ModifiedAt: now}
+	s.meta.Changes = append(s.meta.Changes, change{ID: delVer, Path: from, Action: "delete", Version: delVer, IsDirectory: true, Timestamp: now})
 
 	s.meta.NextID++
 	createVer := strconv.FormatInt(s.meta.NextID, 10)
-	s.meta.Directories[to] = directoryState{Version: createVer, Deleted: false, ModifiedAt: time.Now().UTC()}
-	s.meta.Changes = append(s.meta.Changes, change{ID: createVer, Path: to, Action: "mkdir", Version: createVer, IsDirectory: true, Timestamp: time.Now().UTC()})
+	s.meta.Directories[to] = directoryState{Version: createVer, Deleted: false, ModifiedAt: now}
+	s.meta.Changes = append(s.meta.Changes, change{ID: createVer, Path: to, Action: "mkdir", Version: createVer, IsDirectory: true, Timestamp: now})
+
+	// The moved children need their own rows. Without them a client applying only the folder rows
+	// keeps every file under the old prefix while the server reports the new one, and the two sides
+	// stay apart until a full reconcile. Directories come first so every destination folder exists
+	// by the time a file moves into it; sorting puts parents ahead of their own children.
+	//
+	// Each row gets its own change id: a client filters on `id > cursor`, so reusing the child's
+	// existing version — always older than the cursor — would make the row invisible. The child's
+	// version itself is untouched, since the bytes did not change.
+	subdirs := make([]string, 0, len(s.meta.Directories))
+	for path := range s.meta.Directories {
+		// `to` itself already has its own mkdir row above; a second row would ask the client to move
+		// a source that no longer exists.
+		if path != to && strings.HasPrefix(path, prefixTo) {
+			subdirs = append(subdirs, path)
+		}
+	}
+	sort.Strings(subdirs)
+	for _, path := range subdirs {
+		ds := s.meta.Directories[path]
+		s.meta.NextID++
+		id := strconv.FormatInt(s.meta.NextID, 10)
+		fromPath := from + "/" + strings.TrimPrefix(path, prefixTo)
+		s.meta.Changes = append(s.meta.Changes, change{ID: id, Path: path, From: fromPath, Action: "rename", Version: ds.Version, IsDirectory: true, Timestamp: now})
+	}
+	childFiles := make([]string, 0, len(s.meta.Files))
+	for path := range s.meta.Files {
+		if strings.HasPrefix(path, prefixTo) {
+			childFiles = append(childFiles, path)
+		}
+	}
+	sort.Strings(childFiles)
+	for _, path := range childFiles {
+		st := s.meta.Files[path]
+		s.meta.NextID++
+		id := strconv.FormatInt(s.meta.NextID, 10)
+		fromPath := from + "/" + strings.TrimPrefix(path, prefixTo)
+		s.meta.Changes = append(s.meta.Changes, change{ID: id, Path: path, From: fromPath, Action: "rename", Version: st.Version, Hash: st.Hash, Timestamp: now})
+	}
 
 	if e := s.saveMetaUnlocked(); e != nil {
 		errorJSON(w, 500, "storage_error", "cannot persist rename")
@@ -1877,14 +1934,15 @@ func (s *server) commitFolderDelete(path, physical, ifMatch string) (directorySt
 	if err := s.deleteTreeUnlocked(path, physical); err != nil {
 		return directoryState{}, nil, err
 	}
-	state, err := s.mutateDirectoryUnlocked(path, true)
-	if err == nil {
-		state.Recycled = true
-		state.Explicit = true
-		s.meta.Directories[path] = state
-		err = s.saveMetaUnlocked()
-	}
-	return state, &current, err
+	// One save for both the delete row and its recycle flags. mutateDirectoryUnlocked already
+	// persisted the tombstone; a second save that failed left a deleted folder with no Recycled and
+	// no Explicit flag — present in the tree, invisible in the recycle bin, and never purged.
+	s.meta.NextID++
+	version := strconv.FormatInt(s.meta.NextID, 10)
+	state := directoryState{Version: version, Deleted: true, Recycled: true, Explicit: true, ModifiedAt: time.Now().UTC()}
+	s.meta.Directories[path] = state
+	s.meta.Changes = append(s.meta.Changes, change{ID: version, Path: path, Action: "delete", Version: version, IsDirectory: true, Timestamp: state.ModifiedAt})
+	return state, &current, s.saveMetaUnlocked()
 }
 
 // deleteTreeUnlocked recycles every file below physical, then removes the tree.
@@ -2004,7 +2062,10 @@ func (s *server) commitV1Put(path, destination, temporary, hash string, size int
 		if !exists || !match(ifMatch, current.Version) {
 			return fileState{}, statePointer(current, exists), errPreconditionFailed
 		}
-	} else if ifNoneMatch == "*" && exists {
+	} else if ifNoneMatch == "*" && exists && !current.Deleted {
+		// A tombstone is not a live occupant: recreating a path this server has tombstoned is the
+		// normal way a deleted file comes back. Refusing it left both sides stuck, because no
+		// version is obtainable for a deleted entry to retry with.
 		return fileState{}, &current, errPreconditionFailed
 	}
 
@@ -2281,9 +2342,16 @@ func (s *server) downloadZip(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 404, "not_found", "nothing to download")
 		return
 	}
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", `attachment; filename="nodrive-download.zip"`)
-	zw := zip.NewWriter(w)
+	// Build the archive into a temp file before touching the response. Writing the ZIP straight to
+	// w meant the status line was already 200 when a member failed to open, so the client received a
+	// truncated archive it could not distinguish from a complete one.
+	tmp, err := os.CreateTemp(s.stateDir, "download-*.zip")
+	if err != nil {
+		errorJSON(w, 500, "zip_failed", "cannot create archive")
+		return
+	}
+	defer os.Remove(tmp.Name())
+	zw := zip.NewWriter(tmp)
 	used := map[string]int{}
 	for _, e := range entries {
 		name := e.zipPath
@@ -2294,23 +2362,46 @@ func (s *server) downloadZip(w http.ResponseWriter, r *http.Request) {
 		used[e.zipPath]++
 		f, err := os.Open(e.physical)
 		if err != nil {
-			continue
+			tmp.Close()
+			errorJSON(w, 409, "zip_failed", e.zipPath+" disappeared")
+			return
 		}
 		info, err := f.Stat()
 		if err != nil || !info.Mode().IsRegular() {
 			f.Close()
-			continue
+			tmp.Close()
+			errorJSON(w, 409, "zip_failed", e.zipPath+" is not readable")
+			return
 		}
 		h := &zip.FileHeader{Name: name, Method: zip.Deflate}
 		h.SetMode(info.Mode())
 		h.Modified = info.ModTime()
 		ze, err := zw.CreateHeader(h)
 		if err == nil {
-			io.Copy(ze, f)
+			_, err = io.Copy(ze, f)
 		}
 		f.Close()
+		if err != nil {
+			tmp.Close()
+			errorJSON(w, 500, "zip_failed", "cannot read "+e.zipPath)
+			return
+		}
 	}
-	zw.Close()
+	if err := zw.Close(); err != nil {
+		tmp.Close()
+		errorJSON(w, 500, "zip_failed", "cannot finish archive")
+		return
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		tmp.Close()
+		errorJSON(w, 500, "zip_failed", "cannot stat archive")
+		return
+	}
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="nodrive-download.zip"`)
+	http.ServeContent(w, r, "nodrive-download.zip", info.ModTime(), tmp)
+	tmp.Close()
 }
 func (s *server) delete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "DELETE" {
@@ -2492,7 +2583,7 @@ func (s *server) batchDelete(w http.ResponseWriter, r *http.Request) {
 	type item struct {
 		path, physical, backup string
 		state                  fileState
-		keptVersions           int
+		prevVersions           []versionEntry
 		blobs                  []string
 	}
 	items := make([]item, 0, len(in.Paths))
@@ -2529,20 +2620,38 @@ func (s *server) batchDelete(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	baseChanges, baseNextID := len(s.meta.Changes), s.meta.NextID
+	// rollback restores the first `failed` items — exactly those whose archive step ran — from the
+	// snapshots taken before any mutation. Items after that point were never touched, so rewriting
+	// their version history from a zeroed counter would delete history the request never owned.
 	rollback := func(failed int) {
-		for i := 0; i < failed && i < len(items); i++ {
+		if failed > len(items) {
+			failed = len(items)
+		}
+		for i := 0; i < failed; i++ {
 			it := items[i]
 			if _, statErr := os.Stat(it.physical); errors.Is(statErr, os.ErrNotExist) {
 				_ = os.MkdirAll(filepath.Dir(it.physical), 0700)
 				_ = copyFile(it.backup, it.physical)
 			}
 			s.meta.Files[it.path] = it.state
-			s.meta.Versions[it.path] = s.meta.Versions[it.path][:it.keptVersions]
-			if len(s.meta.Versions[it.path]) == 0 {
+			keep := map[string]bool{}
+			for _, v := range it.prevVersions {
+				keep[v.Blob] = true
+			}
+			for _, v := range s.meta.Versions[it.path] {
+				if !keep[v.Blob] {
+					_ = os.Remove(filepath.Join(s.stateDir, "versions", v.Blob))
+				}
+			}
+			if len(it.prevVersions) == 0 {
 				delete(s.meta.Versions, it.path)
+			} else {
+				s.meta.Versions[it.path] = append([]versionEntry(nil), it.prevVersions...)
 			}
 			for _, blob := range it.blobs {
-				_ = os.Remove(filepath.Join(s.stateDir, "versions", blob))
+				if !keep[blob] {
+					_ = os.Remove(filepath.Join(s.stateDir, "versions", blob))
+				}
 			}
 		}
 		s.meta.Changes = s.meta.Changes[:baseChanges]
@@ -2550,15 +2659,20 @@ func (s *server) batchDelete(w http.ResponseWriter, r *http.Request) {
 		_ = s.saveMetaUnlocked()
 	}
 	for i := range items {
-		items[i].keptVersions = len(s.meta.Versions[items[i].path])
+		items[i].prevVersions = append([]versionEntry(nil), s.meta.Versions[items[i].path]...)
 		if err = s.archiveUnlocked(items[i].path, items[i].backup, items[i].state); err != nil {
-			rollback(len(items))
+			rollback(i)
 			errorJSON(w, 500, "delete_failed", "batch delete failed")
 			return
 		}
-		n := len(s.meta.Versions[items[i].path])
-		if n > items[i].keptVersions {
-			items[i].blobs = append(items[i].blobs, s.meta.Versions[items[i].path][items[i].keptVersions:n][0].Blob)
+		before := map[string]bool{}
+		for _, v := range items[i].prevVersions {
+			before[v.Blob] = true
+		}
+		for _, v := range s.meta.Versions[items[i].path] {
+			if !before[v.Blob] {
+				items[i].blobs = append(items[i].blobs, v.Blob)
+			}
 		}
 	}
 	for i := range items {

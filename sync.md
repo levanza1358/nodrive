@@ -157,6 +157,13 @@ server therefore never creates a second entry that differs only by letter case:
   version history key, any child entries, and the file on disk all move together, and one `rename`
   change is recorded carrying both `from` and `path`. It refuses (`412`) a destination already held
   by a different object under another case, since no client could keep the two apart.
+- A folder rename publishes one `rename` row per moved child, not only the two folder rows. Each
+  row carries `from` and `path`, so a client applying the change feed alone (without a full
+  reconcile) also moves the files. Directories are emitted before files, sorted so every parent
+  folder is created before a child moves into it. Each child row gets a fresh change id: the feed
+  is filtered by `id > cursor`, so reusing the child's own version — always older than the cursor —
+  would hide the row. The child's `version` and `hash` are unchanged, because its bytes did not
+  change.
 - Parent segments of a rename destination are canonicalized too, so a rename cannot fork a second
   directory that differs only by case.
 - On startup `collapseCaseDuplicatesUnlocked` reduces each case-folded path to one spelling. The

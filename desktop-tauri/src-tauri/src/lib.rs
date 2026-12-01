@@ -1,5 +1,6 @@
 mod secret;
 mod sync;
+mod update;
 mod watch;
 
 use std::{
@@ -129,16 +130,29 @@ fn test_connection(server_url: String, password: Option<String>, state: State<'_
     sync::test_url(&server_url, &password)
 }
 
+// can_run mirrors the condition the worker loop applies before a cycle. The commands used to flip
+// the flag on regardless, so a client without a bound folder or a stored password reported
+// "Syncing" while the worker silently skipped every cycle.
+fn can_run(rt: &sync::Runtime) -> bool {
+    !rt.password.is_empty() && !rt.snapshot.needs_setup
+}
+
 #[tauri::command]
 fn toggle_sync(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, String> {
     let mut rt = state.0.lock().map_err(|e| e.to_string())?;
-    rt.snapshot.running = !rt.snapshot.running;
-    rt.snapshot.status = if rt.snapshot.running {
-        "Syncing"
+    if rt.snapshot.running {
+        rt.snapshot.running = false;
+        rt.snapshot.status = "Paused".into();
+    } else if !can_run(&rt) {
+        return Err(if rt.snapshot.needs_setup {
+            "Finish setup first".into()
+        } else {
+            "Enter the server password first".into()
+        });
     } else {
-        "Paused"
+        rt.snapshot.running = true;
+        rt.snapshot.status = "Syncing".into();
     }
-    .into();
     rt.generation += 1;
     let snapshot = rt.snapshot.clone();
     let _ = app.emit("state-changed", snapshot.clone());
@@ -154,6 +168,13 @@ fn open_main(app: AppHandle) {
 #[tauri::command]
 fn retry_sync(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, String> {
     let mut rt = state.0.lock().map_err(|e| e.to_string())?;
+    if !can_run(&rt) {
+        return Err(if rt.snapshot.needs_setup {
+            "Finish setup first".into()
+        } else {
+            "Enter the server password first".into()
+        });
+    }
     rt.snapshot.running = true;
     rt.snapshot.status = "Syncing".into();
     rt.generation += 1;
@@ -674,6 +695,7 @@ pub fn run() {
             }
             worker(app.handle().clone(), shared.clone());
             watch::start(shared.clone());
+            update::start(shared.clone());
             Ok(())
         })
         .on_window_event(|window, event| {

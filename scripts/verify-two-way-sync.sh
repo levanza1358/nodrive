@@ -41,7 +41,7 @@ client_pull() {
     cur=$(cat "$dir.cursor" 2>/dev/null || echo 0)
     auth "$BASE/api/v1/changes?after=$cur" >"$WORK/changes.json"
     jq -r '.changes[] | [.change_id,.path,.action,.version,(.is_directory // false)] | @tsv' \
-        "$WORK/changes.json" >"$WORK/list"
+        "$WORK/changes.json" | tr -d '\r' >"$WORK/list"
     while IFS='	' read -r id path action version isdir; do
         case "$action" in
             upload|restore|mkdir)
@@ -104,7 +104,7 @@ client_push() {
         set_baseline "$dir" "$path" "$hash"
     done <"$WORK/local"
     jq -r '.files | to_entries[] | select(.value.deleted != true) | [.key,.value.version] | @tsv' \
-        "$WORK/manifest.json" >"$WORK/remote"
+        "$WORK/manifest.json" | tr -d '\r' >"$WORK/remote"
     while IFS='	' read -r path version; do
         [ -n "$path" ] || continue
         [ -e "$dir/$path" ] && continue

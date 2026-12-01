@@ -1093,12 +1093,16 @@ fn take_deletion(deletes: &mut DeleteAllowance, shared: &Shared, app: &AppHandle
     }
 }
 
-// Windows reports a file held open by another process as "os error 32"; Rust has no ErrorKind for
-// it. Match the raw code so an open workbook is retried, not reported as a failed sync.
+// Windows reports a file held open by another process as "os error 32"; some editors surface it as
+// access denied instead. Both clear once the file is closed, so the path is retried next cycle.
+// Elsewhere access denied is the file's own permissions and no retry changes that — treating it as
+// transient there made every cycle add another conflict copy of the same unreadable file.
 fn is_transient_io_error(error: &std::io::Error) -> bool {
-    error.kind() == ErrorKind::NotFound
-        || error.kind() == ErrorKind::PermissionDenied
-        || (cfg!(windows) && error.raw_os_error() == Some(32))
+    if error.kind() == ErrorKind::NotFound {
+        return true;
+    }
+    cfg!(windows)
+        && (error.kind() == ErrorKind::PermissionDenied || error.raw_os_error() == Some(32))
 }
 
 fn profile(settings: &Settings) -> PathBuf {
@@ -1124,7 +1128,21 @@ fn profile(settings: &Settings) -> PathBuf {
 }
 
 fn load_state(settings: &Settings) -> Result<SyncState, String> {
-    let path = profile(settings).join("sync-state.json");
+    let dir = profile(settings);
+    let path = dir.join("sync-state.json");
+    // A crash between writing the temp file and renaming it leaves one orphan per attempt; they are
+    // never read again and would accumulate forever.
+    if let Ok(entries) = fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("sync-state.tmp-")
+            {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
     if !path.exists() {
         return Ok(SyncState::default());
     }
@@ -1841,26 +1859,47 @@ fn incremental_reconcile(
                                 "Renamed locally",
                             ),
                             // The old name was already gone (the watcher caught a local rename
-                            // first). The next scan uploads the new spelling, so keep going.
+                            // first, or a parent folder row already carried these children over).
+                            // Nothing is lost, so stay quiet when the destination is in place.
                             Err(e) if !old.exists() => {
-                                push(
-                                    shared,
-                                    app,
-                                    "Warning",
-                                    "Rename",
-                                    &ch.path,
-                                    format!("Skipped stale rename: {e}"),
-                                );
+                                if !new.exists() {
+                                    push(
+                                        shared,
+                                        app,
+                                        "Warning",
+                                        "Rename",
+                                        &ch.path,
+                                        format!("Skipped stale rename: {e}"),
+                                    );
+                                }
                             }
                             Err(e) => return Err(e.to_string()),
                         }
                     }
                 }
                 if ch.is_directory {
+                    let old_key = ch.from.to_lowercase();
+                    if !ch.from.is_empty() && old_key != key {
+                        state.directories.remove(&old_key);
+                    }
                     state.directories.insert(key, ch.version.clone());
-                } else if let Some(b) = state.baseline.get_mut(&key) {
-                    b.version = ch.version.clone();
-                    b.path = ch.path.clone();
+                } else {
+                    // A move, not just a spelling change: the baseline entry is still filed under
+                    // the source path, so looking it up by destination would miss it and the next
+                    // cycle would read the old path as a local deletion and re-upload the new one.
+                    let old_key = if ch.from.is_empty() || ch.from == ch.path {
+                        key.clone()
+                    } else {
+                        ch.from.to_lowercase()
+                    };
+                    if let Some(mut b) = state.baseline.remove(&old_key) {
+                        b.version = ch.version.clone();
+                        b.path = ch.path.clone();
+                        state.baseline.insert(key, b);
+                    } else if let Some(b) = state.baseline.get_mut(&key) {
+                        b.version = ch.version.clone();
+                        b.path = ch.path.clone();
+                    }
                 }
             }
             _ => {}
@@ -2377,11 +2416,31 @@ fn part_path(target: &Path) -> PathBuf {
 // Swaps a finished download into place. Windows refuses to replace a file another program holds
 // open, which is the normal state of a document being edited in Word, so the caller reports the
 // one path and retries on a later cycle instead of failing the whole sync.
+//
+// The existing file is moved aside rather than deleted first: between a successful remove and a
+// failed rename the user had no copy at all. With the swap, a failed rename puts the old file back.
+// The backup is named with the `.nodrive-` prefix so the scan never treats it as user content.
 fn install_file(part: &Path, target: &Path) -> std::io::Result<()> {
-    if target.exists() {
-        fs::remove_file(target)?;
+    if !target.exists() {
+        return fs::rename(part, target);
     }
-    fs::rename(part, target)
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let backup = target.with_file_name(format!(".nodrive-old-{name}"));
+    let _ = fs::remove_file(&backup);
+    fs::rename(target, &backup)?;
+    match fs::rename(part, target) {
+        Ok(()) => {
+            let _ = fs::remove_file(&backup);
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::rename(&backup, target);
+            Err(e)
+        }
+    }
 }
 
 fn download(
