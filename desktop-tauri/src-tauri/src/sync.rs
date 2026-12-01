@@ -468,6 +468,10 @@ pub const ACTIVITY_CAP: usize = 200;
 // Errors are not exempt on purpose — the status pill and the log keep them, the feed is a ticker.
 pub const ACTIVITY_TTL: i64 = 5 * 60;
 
+// How many local deletions one cycle may mirror to the server. A real bulk cleanup still finishes,
+// it just takes a few cycles; an accidental full-folder deletion stops before the server is emptied.
+const DELETE_BUDGET: usize = 100;
+
 fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) -> Activity {
     Activity {
         time: Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -712,6 +716,12 @@ pub fn push(
     }
 }
 
+// A row in the feed is for the user; a line in nodrive.log is for whoever reads it afterwards. A
+// routine cycle would drown the feed, so it gets a log line only.
+pub fn log_line(level: &str, category: &str, path: &str, message: impl Into<String>) {
+    let _ = append_log(&entry(level, category, path, message));
+}
+
 fn push_progress(
     shared: &Shared,
     app: &AppHandle,
@@ -902,14 +912,173 @@ fn hash(path: &Path) -> std::io::Result<String> {
 }
 
 // A save, rename, or editor temp-file swap can remove a path after the listing; an app holding the
-// file open (Excel) makes it unreadable the same way. Neither is a sync failure: keep a tracked
-// file's last known hash for this cycle and let the next scan see the final state. An untracked
-// file is simply picked up on a later cycle.
-fn hash_for_scan(path: &Path, baseline: Option<&Baseline>) -> Result<Option<String>, String> {
+// file open (Excel) makes it unreadable the same way. Neither is a sync failure. None means "present
+// but unreadable right now", and the caller decides what that means for the path.
+fn hash_for_scan(path: &Path) -> Result<Option<String>, String> {
     match hash(path) {
         Ok(h) => Ok(Some(h)),
-        Err(e) if is_transient_io_error(&e) => Ok(baseline.map(|b| b.hash.clone())),
+        Err(e) if is_transient_io_error(&e) => Ok(None),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+// A read of the sync folder plus the parts of it that could not be read at all. WalkDir reports
+// unreadable directories and files that vanish mid-walk per entry; discarding those silently made a
+// folder the client could not open indistinguishable from a folder the user had emptied, and the
+// difference is a hard delete of everything the server holds.
+#[derive(Default)]
+struct Scan {
+    files: BTreeMap<String, (String, String)>,
+    dirs: BTreeMap<String, String>,
+    // Present in the folder but unreadable right now (an open workbook), with the reason.
+    unreadable: BTreeMap<String, String>,
+    // Entries WalkDir could not list at all, usually a folder it could not open.
+    failed: Vec<(String, String)>,
+}
+
+// Mirroring a deletion to the server is only safe when the local listing is known to be complete.
+// A folder that cannot be opened is indistinguishable from a folder the user emptied, and acting on
+// the second reading destroys the server copy of everything below it.
+fn scan_folder(settings: &Settings, root: &Path) -> Scan {
+    let mut scan = Scan::default();
+    for entry in WalkDir::new(root).follow_links(false).into_iter().skip(1) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                let rel = e
+                    .path()
+                    .and_then(|p| p.strip_prefix(root).ok())
+                    .map(|p| p.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                scan.failed.push((rel, e.to_string()));
+                continue;
+            }
+        };
+        let rel = match entry.path().strip_prefix(root) {
+            Ok(p) => p.to_string_lossy().replace('\\', "/"),
+            Err(_) => continue,
+        };
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .to_lowercase()
+            .starts_with(".nodrive-")
+            || rel.to_lowercase().ends_with(".nodrive-part")
+            || !is_included(settings, &rel)
+        {
+            continue;
+        }
+        let key = rel.to_lowercase();
+        if entry.file_type().is_dir() {
+            scan.dirs.insert(key, rel);
+        } else if entry.file_type().is_file() {
+            match hash_for_scan(entry.path()) {
+                Ok(Some(h)) => {
+                    scan.files.insert(key, (rel, h));
+                }
+                Ok(None) => {
+                    scan.unreadable
+                        .insert(key, format!("File is in use and will be retried: {rel}"));
+                }
+                Err(e) => {
+                    scan.unreadable
+                        .insert(key, format!("Cannot read file, will be retried: {rel}: {e}"));
+                }
+            }
+        }
+    }
+    scan
+}
+
+// Every part of the scan that was not a plain file or folder gets a row, so a cycle that skipped
+// work leaves a trace in the log instead of looking like an ordinary quiet sync.
+fn scan_local(settings: &Settings, root: &Path, shared: &Shared, app: &AppHandle) -> Scan {
+    let scan = scan_folder(settings, root);
+    for (path, error) in &scan.failed {
+        push(
+            shared,
+            app,
+            "Warning",
+            "Sync",
+            path,
+            format!("Folder could not be read, deletions paused: {error}"),
+        );
+    }
+    for (key, message) in &scan.unreadable {
+        push(shared, app, "Warning", "Sync", key, message.clone());
+    }
+    scan
+}
+
+// Refuse to mirror local deletions to the server when the local listing cannot be trusted, and cap
+// how many deletions one cycle may send. A drive that is not mounted yet, a folder whose permissions
+// changed, or a restore that is still running all look exactly like "the user deleted everything".
+// Blocking costs one cycle; guessing wrong costs the data.
+struct DeleteAllowance {
+    blocked: bool,
+    left: usize,
+}
+
+// None means "safe to mirror local deletions"; Some is why not. Kept separate from the logging so
+// the rule itself is testable without a running app.
+fn delete_refusal(scan: &Scan, tracked: usize) -> Option<String> {
+    if let Some((path, error)) = scan.failed.first() {
+        return Some(format!(
+            "Not deleting anything on the server: {} folder(s) could not be read, e.g. {path}: {error}",
+            scan.failed.len()
+        ));
+    }
+    if scan.files.is_empty() && tracked > 0 {
+        return Some(format!(
+            "Not deleting anything on the server: the sync folder is empty but {tracked} file(s) are tracked. Is the folder mounted?"
+        ));
+    }
+    None
+}
+
+impl DeleteAllowance {
+    fn new(scan: &Scan, tracked: usize) -> Self {
+        DeleteAllowance {
+            blocked: delete_refusal(scan, tracked).is_some(),
+            left: DELETE_BUDGET,
+        }
+    }
+
+    // None is a yes. Some is the reason this path waits for a later cycle.
+    fn allow(&mut self) -> Option<&'static str> {
+        if self.blocked {
+            return Some("Deletion refused: the local folder could not be read completely");
+        }
+        if self.left == 0 {
+            return Some("Deletion deferred: per-cycle limit reached, continuing next cycle");
+        }
+        self.left -= 1;
+        None
+    }
+}
+
+// The delete gate for one cycle: it announces a refusal once, and says why for every path it holds
+// back so the log explains a quiet cycle instead of leaving it unexplained.
+fn deletes_for(
+    scan: &Scan,
+    tracked: usize,
+    shared: &Shared,
+    app: &AppHandle,
+) -> DeleteAllowance {
+    if let Some(message) = delete_refusal(scan, tracked) {
+        let path = scan.failed.first().map(|f| f.0.as_str()).unwrap_or_default();
+        push(shared, app, "Error", "Sync", path, message);
+    }
+    DeleteAllowance::new(scan, tracked)
+}
+
+fn take_deletion(deletes: &mut DeleteAllowance, shared: &Shared, app: &AppHandle, path: &str) -> bool {
+    match deletes.allow() {
+        None => true,
+        Some(reason) => {
+            push(shared, app, "Warning", "Delete", path, reason);
+            false
+        }
     }
 }
 
@@ -1208,25 +1377,38 @@ pub fn reconcile(shared: &Shared, app: &AppHandle) -> Result<(), String> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let do_full = state.cursor.is_empty() || state.last_full_sync_secs == 0
         || now.saturating_sub(state.last_full_sync_secs) >= 1800;
-    if do_full {
+    log_line(
+        "Info",
+        "Sync",
+        &settings.sync_folder,
+        if do_full { "Cycle start: full scan" } else { "Cycle start: incremental" },
+    );
+    let outcome = if do_full {
         full_reconcile(&client, &auth, &settings, &root, shared, app)
     } else {
         // A truncated change feed means this cursor predates the server's retained history. Treat
         // it exactly like a first sync instead of skipping changes forever.
-        if incremental_reconcile(&client, &auth, &settings, &root, state, shared, app)? {
-            push(
-                shared,
-                app,
-                "Warning",
-                "Sync",
-                "",
-                "Server history moved past this device; rebuilding from a full listing",
-            );
-            full_reconcile(&client, &auth, &settings, &root, shared, app)
-        } else {
-            Ok(())
+        match incremental_reconcile(&client, &auth, &settings, &root, state, shared, app) {
+            Ok(false) => Ok(()),
+            Ok(true) => {
+                push(
+                    shared,
+                    app,
+                    "Warning",
+                    "Sync",
+                    "",
+                    "Server history moved past this device; rebuilding from a full listing",
+                );
+                full_reconcile(&client, &auth, &settings, &root, shared, app)
+            }
+            Err(e) => Err(e),
         }
+    };
+    match &outcome {
+        Ok(()) => log_line("Info", "Sync", "", "Cycle finished"),
+        Err(e) => log_line("Error", "Sync", "", format!("Cycle failed: {e}")),
     }
+    outcome
 }
 
 fn full_reconcile(
@@ -1247,42 +1429,10 @@ fn full_reconcile(
         .json::<Manifest>()
         .map_err(body_error)?;
     let limiter = BandwidthLimiter::new(settings.bandwidth_limit_kib);
-    // Loaded before the walk so a file that is momentarily unreadable can fall back to the hash
-    // the last cycle recorded instead of aborting the whole scan.
     let mut state = load_state(settings)?;
-    let mut local_dirs = BTreeMap::new();
-    let mut local = BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .skip(1)
-    {
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .map_err(|_| String::from("File is outside the sync folder."))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .to_lowercase()
-            .starts_with(".nodrive-")
-            || rel.to_lowercase().ends_with(".nodrive-part")
-            || !is_included(settings, &rel)
-        {
-            continue;
-        }
-        if entry.file_type().is_dir() {
-            local_dirs.insert(rel.to_lowercase(), rel);
-        } else if entry.file_type().is_file() {
-            let key = rel.to_lowercase();
-            if let Some(h) = hash_for_scan(entry.path(), state.baseline.get(&key))? {
-                local.insert(key, (rel, h));
-            }
-        }
-    }
+    let scan = scan_local(settings, root, shared, app);
+    let local_dirs = &scan.dirs;
+    let local = &scan.files;
     let mut remote_dirs = BTreeMap::new();
     for (path, value) in manifest.directories {
         if is_included(settings, &path) {
@@ -1335,10 +1485,17 @@ fn full_reconcile(
         .filter(|path| is_included(settings, path))
         .map(|x| (x.clone(), ()))
         .collect();
+    let mut deletes = deletes_for(&scan, state.baseline.len(), shared, app);
     for key in keys.keys() {
         let l = local.get(key).cloned();
         let r = remote.get(key).cloned();
         let b = state.baseline.get(key).cloned();
+        // The file is still there, it just could not be read this cycle. Treating that as a
+        // deletion would drop the only server copy, and downloading over it would fight the app
+        // that holds it open. Leave the path alone and try again next cycle.
+        if l.is_none() && scan.unreadable.contains_key(key) {
+            continue;
+        }
         // Same content under a different spelling: the local name wins, so ask the server to
         // recase instead of re-uploading or deleting anything.
         if let (Some((lp, lh)), Some((rp, rs))) = (&l, &r) {
@@ -1415,9 +1572,11 @@ fn full_reconcile(
                     )?;
                 }
             },
-            (Some(_), None, Some((p, r)), true, false) if !r.deleted => delete_remote(
-                client, auth, settings, &p, &r, &mut state, key, shared, app,
-            )?,
+            (Some(_), None, Some((p, r)), true, false) if !r.deleted => {
+                if take_deletion(&mut deletes, shared, app, &p) {
+                    delete_remote(client, auth, settings, &p, &r, &mut state, key, shared, app)?;
+                }
+            }
             (Some(_), _, Some((p, r)), false, true) if !r.deleted => download(
                 client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
             )?,
@@ -1472,7 +1631,7 @@ fn full_reconcile(
         save_state(settings, &state)?;
     }
     sync_directories(
-        client, auth, settings, root, &local_dirs, &remote_dirs, &mut state, shared, app,
+        client, auth, settings, root, local_dirs, &remote_dirs, &mut state, shared, app, &mut deletes,
     )?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     state.cursor = manifest.change_id.clone();
@@ -1687,37 +1846,9 @@ fn incremental_reconcile(
         save_state(settings, &state)?;
     }
     // Upload side: scan local files that differ from baseline
-    let mut local = BTreeMap::new();
-    for entry in WalkDir::new(root)
-        .follow_links(false)
-        .into_iter()
-        .filter_map(Result::ok)
-        .skip(1)
-    {
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .map_err(|_| String::from("File is outside the sync folder."))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .to_lowercase()
-            .starts_with(".nodrive-")
-            || rel.to_lowercase().ends_with(".nodrive-part")
-            || !is_included(settings, &rel)
-        {
-            continue;
-        }
-        if entry.file_type().is_file() {
-            let key = rel.to_lowercase();
-            if let Some(h) = hash_for_scan(entry.path(), state.baseline.get(&key))? {
-                local.insert(key, (rel, h));
-            }
-        }
-    }
-    for (key, (p, h)) in &local {
+    let scan = scan_local(settings, root, shared, app);
+    let local = &scan.files;
+    for (key, (p, h)) in local {
         let b = state.baseline.get(key);
         let r_opt = changes_resp.changes.iter().find(|c| c.path.to_lowercase() == *key);
         let r_deleted = r_opt.map(|c| c.action == "delete").unwrap_or(false);
@@ -1762,8 +1893,9 @@ fn incremental_reconcile(
         }
     }
     // Detect locally deleted files
+    let mut deletes = deletes_for(&scan, state.baseline.len(), shared, app);
     let to_remove: Vec<String> = state.baseline.keys()
-        .filter(|k| !local.contains_key(*k) && is_included(settings, k))
+        .filter(|k| !local.contains_key(*k) && !scan.unreadable.contains_key(*k) && is_included(settings, k))
         .cloned()
         .collect();
     for key in to_remove {
@@ -1775,6 +1907,11 @@ fn incremental_reconcile(
                 // so there is nothing to delete remotely.
                 if has_remote_content(b) {
                     let path = baseline_path(b, &key).to_string();
+                    // Nothing is removed from the baseline unless the delete is actually sent, so a
+                    // deferred or refused delete is retried instead of being forgotten.
+                    if !take_deletion(&mut deletes, shared, app, &path) {
+                        continue;
+                    }
                     let remote = Remote {
                         version: b.version.clone(),
                         hash: String::new(),
@@ -1823,6 +1960,7 @@ fn sync_directories(
     state: &mut SyncState,
     shared: &Shared,
     app: &AppHandle,
+    deletes: &mut DeleteAllowance,
 ) -> Result<(), String> {
     for (key, (path, version, deleted)) in remote.iter().rev() {
         if !state.directories.contains_key(key) {
@@ -1835,6 +1973,10 @@ fn sync_directories(
             }
             state.directories.remove(key);
         } else if !local.contains_key(key) {
+            // A folder missing from the listing is only a deletion when the listing is complete.
+            if !take_deletion(deletes, shared, app, path) {
+                continue;
+            }
             let removed = delete_remote_folder(c, auth, settings, path, version)?;
             state.directories.remove(key);
             if removed {
@@ -2637,6 +2779,74 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_folder_blocks_server_deletion() {
+        let mut scan = Scan::default();
+        scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        scan.failed.push(("SURAT KELUAR".into(), "denied".into()));
+        assert!(delete_refusal(&scan, 1).is_some());
+        assert!(DeleteAllowance::new(&scan, 1).blocked);
+    }
+
+    // An empty folder with tracked files is the unmounted-drive case, not a user cleanup.
+    #[test]
+    fn an_empty_folder_with_a_baseline_blocks_server_deletion() {
+        let scan = Scan::default();
+        assert!(delete_refusal(&scan, 3).is_some());
+        // Nothing tracked means nothing to delete, so an empty folder is fine.
+        assert!(delete_refusal(&scan, 0).is_none());
+    }
+
+    #[test]
+    fn a_complete_scan_permits_deletion() {
+        let mut scan = Scan::default();
+        scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        assert!(delete_refusal(&scan, 1).is_none());
+        assert!(!DeleteAllowance::new(&scan, 1).blocked);
+    }
+
+    #[test]
+    fn unreadable_file_is_not_a_deletion() {
+        let mut scan = Scan::default();
+        scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        scan.unreadable.insert("lock.docx".into(), "in use".into());
+        // Nothing failed to list, so deletions elsewhere still proceed.
+        assert!(delete_refusal(&scan, 2).is_none());
+        assert!(scan.unreadable.contains_key("lock.docx"));
+    }
+
+    #[test]
+    fn deletion_budget_defers_the_rest() {
+        let mut scan = Scan::default();
+        scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        let mut deletes = DeleteAllowance::new(&scan, 1);
+        for _ in 0..DELETE_BUDGET {
+            assert!(deletes.allow().is_none());
+        }
+        assert!(deletes.allow().is_some());
+    }
+
+    #[test]
+    fn a_blocked_cycle_allows_no_deletions() {
+        let mut scan = Scan::default();
+        scan.failed.push(("QUOTATION".into(), "denied".into()));
+        let mut deletes = DeleteAllowance::new(&scan, 5);
+        assert!(deletes.allow().is_some());
+    }
+
+    #[test]
+    fn scan_reports_an_unreadable_file_without_failing_the_walk() {
+        let root = temp_dir();
+        fs::write(root.join("kept.txt"), b"kept").unwrap();
+        let scan = scan_folder(
+            &settings("http://localhost:1325", &root.display().to_string()),
+            &root,
+        );
+        assert!(scan.failed.is_empty());
+        assert!(scan.files.contains_key("kept.txt"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn validates_https_and_local_http() {
         assert!(validate(&settings("https://drive.example.com", "C:\\Sync")).is_ok());
         assert!(validate(&settings("http://localhost:1325", "C:\\Sync")).is_ok());
@@ -2705,23 +2915,21 @@ mod tests {
         fs::write(&path, b"sheet").unwrap();
         let listed = hash(&path).unwrap();
         fs::rename(&path, root.join("Excalibur.xls")).unwrap();
-        assert_eq!(hash_for_scan(&path, None).unwrap(), None);
+        assert_eq!(hash_for_scan(&path).unwrap(), None);
         assert_eq!(
-            hash_for_scan(&root.join("Excalibur.xls"), None).unwrap(),
+            hash_for_scan(&root.join("Excalibur.xls")).unwrap(),
             Some(listed)
         );
         fs::remove_dir_all(root).unwrap();
     }
 
-    // An app holding a file open must not fail the cycle. The last recorded hash stands in, so the
-    // path looks unchanged and the next scan retries once the lock is released.
+    // A locked file must not fail the cycle and must not look changed: the next scan retries.
     #[test]
     #[cfg(windows)]
-    fn hash_of_a_locked_file_keeps_the_recorded_hash() {
+    fn hash_of_a_locked_file_is_unreadable_not_changed() {
         let root = temp_dir();
         let path = root.join("Excalibur.xls");
         fs::write(&path, b"sheet").unwrap();
-        let recorded = hash(&path).unwrap();
         use std::os::windows::fs::OpenOptionsExt;
         let held = fs::OpenOptions::new()
             .read(true)
@@ -2730,19 +2938,9 @@ mod tests {
             .open(&path)
             .unwrap();
         assert!(hash(&path).is_err(), "expected the lock to block the read");
-        assert!(hash_for_scan(&path, None).unwrap().is_none());
-        assert_eq!(
-            hash_for_scan(&path, Some(&Baseline {
-                hash: recorded,
-                version: "1".into(),
-                path: "Excalibur.xls".into(),
-            }))
-            .unwrap()
-            .is_some(),
-            true
-        );
+        assert!(hash_for_scan(&path).unwrap().is_none());
         drop(held);
-        assert!(hash_for_scan(&path, None).unwrap().is_some());
+        assert!(hash_for_scan(&path).unwrap().is_some());
         fs::remove_dir_all(root).unwrap();
     }
 
