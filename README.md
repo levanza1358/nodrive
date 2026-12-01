@@ -1,24 +1,26 @@
 # NoDrive
 
-Personal cloud storage single-user: server Go tanpa dependency eksternal, web file manager, dan
-desktop client (Tauri) dengan two-way mirror sync.
+Personal single-user cloud storage: a dependency-free Go server, a web file manager, and a Tauri
+desktop client with two-way mirror sync.
 
-- [Tampilan](#tampilan)
-- [Cara Kerja](#cara-kerja)
-- [Instalasi cepat](#instalasi-cepat)
-- [Instalasi manual per OS](#instalasi-manual-per-os)
-- [Konfigurasi](#konfigurasi)
-- [Keamanan](#keamanan)
-- [Backup dan restore](#backup-dan-restore)
+<sub>Bahasa Indonesia: [README.id.md](README.id.md)</sub>
+
+- [Screenshots](#screenshots)
+- [How it works](#how-it-works)
+- [Quick install](#quick-install)
+- [Per-OS manual install](#per-os-manual-install)
+- [Configuration](#configuration)
+- [Security](#security)
+- [Backup and restore](#backup-and-restore)
 - [Upgrade](#upgrade)
 - [Desktop client](#desktop-client)
-- [Build dari source](#build-dari-source)
+- [Build from source](#build-from-source)
 - [Troubleshooting](#troubleshooting)
-- [Komponen dan dokumen](#komponen-dan-dokumen)
+- [Components and docs](#components-and-docs)
 
-## Tampilan
+## Screenshots
 
-Web UI, light dan dark:
+Web UI, light and dark:
 
 | Dashboard (light) | Dashboard (dark) |
 | --- | --- |
@@ -34,18 +36,18 @@ Desktop client (Tauri):
 | --- | --- |
 | ![Desktop light](docs/screenshots/desktop-light.png) | ![Desktop dark](docs/screenshots/desktop-dark.png) |
 
-## Cara Kerja
+## How it works
 
-- Server Go melayani API, web UI statis, dan menyimpan file di `DATA_DIR`.
-- Metadata, tombstone, share, dan riwayat versi disimpan terpisah di `STATE_DIR`.
-- Desktop client memantau folder lokal dan melakukan sync dua arah (lihat [`sync.md`](sync.md)).
-- Default listen `localhost:1325`. Untuk akses dari luar, taruh di belakang Nginx HTTPS
+- The Go server serves the API and the static web UI, and stores files under `DATA_DIR`.
+- Metadata, tombstones, shares, and version history live separately in `STATE_DIR`.
+- The desktop client watches a local folder and syncs both ways (see [`sync.md`](sync.md)).
+- Default listen address is `localhost:1325`. For external access put it behind Nginx HTTPS
   (`deploy/nginx.conf.example`).
 
-## Instalasi cepat
+## Quick install
 
-Script installer menangani binary, aset web, password, service (systemd/launchd), dan verifikasi
-`/api/config`. Butuh: salah satu dari Go 1.22+ **atau** binary prebuilt, dan `curl`.
+The installer handles the binary, web assets, password, service (systemd/launchd), and verifies
+`/api/config`. Requirements: either Go 1.22+ **or** a prebuilt binary, plus `curl`.
 
 ### Linux (systemd)
 
@@ -55,35 +57,35 @@ cd nodrive
 sudo ./scripts/install.sh
 ```
 
-Selesai. Server berjalan di `http://127.0.0.1:1325`, unit `nodrive` aktif dan auto-start.
+Done. The server runs at `http://127.0.0.1:1325`, unit `nodrive` is enabled and starts on boot.
 
-Tanpa Go di server, pakai binary rilis (aset web tetap dari checkout):
+No Go on the server? Use the release binary (web assets still come from the checkout):
 
 ```sh
 sudo NODRIVE_BINARY_URL=https://git.miraya.my.id/kmzway000/nodrive/releases/download/v0.1.0/nodrive-server-linux-amd64 \
   ./scripts/install.sh --password-file /root/nodrive-pass
 ```
 
-Opsi lengkap: `./scripts/install.sh --help`
+Full options: `./scripts/install.sh --help`
 
-| Opsi | Arti |
+| Option | Meaning |
 | --- | --- |
-| `--port N` | Port listen (default `1325`, bind `127.0.0.1`) |
-| `--dir PATH` | Direktori instalasi (default `/opt/nodrive`) |
-| `--password VALUE` | Password login; default dibuat acak |
-| `--password-file F` | Ambil password dari file (hindari jejak di shell history) |
-| `--no-service` | Jangan pasang unit systemd; cetak perintah jalan manual |
-| `--uninstall` | Hentikan + hapus unit, binary, dan web |
-| `--purge` | Dengan `--uninstall`: hapus juga `data` dan `state` |
+| `--port N` | Listen port (default `1325`, binds `127.0.0.1`) |
+| `--dir PATH` | Install directory (default `/opt/nodrive`) |
+| `--password VALUE` | Login password; generated randomly by default |
+| `--password-file F` | Read the password from a file (keeps it out of shell history) |
+| `--no-service` | Skip the systemd unit; prints a manual start command |
+| `--uninstall` | Stop and remove the unit, binary, and web assets |
+| `--purge` | With `--uninstall`: also delete `data` and `state` |
 
-Env yang dibaca script: `NODRIVE_REPO`, `NODRIVE_REF` (default `master`), `NODRIVE_SRC`
-(pakai checkout lokal), `NODRIVE_BINARY_URL` (binary prebuilt bila Go tidak ada).
+Environment variables read by the script: `NODRIVE_REPO`, `NODRIVE_REF` (default `master`),
+`NODRIVE_SRC` (use a local checkout), `NODRIVE_BINARY_URL` (prebuilt binary when Go is absent).
 
 Uninstall:
 
 ```sh
-sudo ./scripts/install.sh --uninstall        # data dipertahankan
-sudo ./scripts/install.sh --uninstall --purge # data dihapus
+sudo ./scripts/install.sh --uninstall         # keeps data
+sudo ./scripts/install.sh --uninstall --purge # deletes data
 ```
 
 ### macOS (launchd)
@@ -94,8 +96,8 @@ cd nodrive
 ./scripts/install.sh
 ```
 
-Terpasang di `~/.local/opt/nodrive` dengan launch agent `com.nodrive.server` (auto-start saat login),
-data di `~/.local/share/nodrive`. Tidak butuh `sudo`. Log: `~/.local/opt/nodrive/nodrive.log`.
+Installs to `~/.local/opt/nodrive` with a `com.nodrive.server` launch agent (starts at login);
+data lives in `~/.local/share/nodrive`. No `sudo` needed. Log: `~/.local/opt/nodrive/nodrive.log`.
 
 ### Windows (PowerShell)
 
@@ -105,30 +107,30 @@ cd nodrive
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
 
-Terpasang di `%LOCALAPPDATA%\NoDrive`, terdaftar sebagai scheduled task **NoDrive Server** yang
-jalan saat logon. Opsi: `-Port`, `-Dir`, `-Password`, `-PasswordFile`, `-BinaryPath`, `-BinaryUrl`,
+Installs to `%LOCALAPPDATA%\NoDrive` and registers the scheduled task **NoDrive Server**, which runs
+at logon. Options: `-Port`, `-Dir`, `-Password`, `-PasswordFile`, `-BinaryPath`, `-BinaryUrl`,
 `-NoTask`, `-Uninstall`, `-Purge`.
 
 ```powershell
-.\scripts\install.ps1 -Uninstall          # hentikan + hapus binary/env
-.\scripts\install.ps1 -Uninstall -Purge   # hapus juga data dan state
+.\scripts\install.ps1 -Uninstall          # stop and remove binary/env
+.\scripts\install.ps1 -Uninstall -Purge   # also delete data and state
 ```
 
-Password tersimpan di `%LOCALAPPDATA%\NoDrive\nodrive.env` (ACL hanya user saat ini).
+The password is stored in `%LOCALAPPDATA%\NoDrive\nodrive.env` (ACL: current user only).
 
 ### Docker
 
 ```bash
 cp .env.example .env
-# edit NODRIVE_PASSWORD
+# set NODRIVE_PASSWORD
 docker compose up -d --build
 ```
 
-Compose hanya membuka `127.0.0.1:1325`; publikasikan lewat Nginx HTTPS.
+Compose only publishes `127.0.0.1:1325`; expose it through Nginx HTTPS.
 
-## Instalasi manual per OS
+## Per-OS manual install
 
-### Linux tanpa script
+### Linux without the script
 
 ```sh
 cd server
@@ -140,7 +142,7 @@ sudo install -d /opt/nodrive/web
 sudo install -m 0755 nodrive-server /opt/nodrive/nodrive-server
 sudo cp -a ../web/. /opt/nodrive/web/
 
-# password: file root-owned 0600
+# password: root-owned file, mode 0600
 sudo install -d -m 0750 /etc/nodrive
 sudo sh -c 'umask 077; printf "NODRIVE_PASSWORD=%s\n" "$(openssl rand -base64 24)" > /etc/nodrive/nodrive.env'
 sudo chown root:nodrive /etc/nodrive/nodrive.env
@@ -151,46 +153,47 @@ sudo systemctl enable --now nodrive
 curl --fail http://127.0.0.1:1325/api/config
 ```
 
-### HTTPS dengan Nginx
+### HTTPS with Nginx
 
 ```sh
 sudo cp deploy/nginx.conf.example /etc/nginx/conf.d/nodrive.conf
-# ganti server_name + path sertifikat, lalu:
+# change server_name and certificate paths, then:
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Contoh sudah memuat `client_max_body_size 0`, `proxy_request_buffering off`, dan timeout 3600s
-agar upload besar tidak gagal.
+The example already sets `client_max_body_size 0`, `proxy_request_buffering off`, and a 3600s
+timeout so large uploads do not fail.
 
-## Konfigurasi
+## Configuration
 
-| Env | Default | Keterangan |
+| Env | Default | Description |
 | --- | --- | --- |
-| `LISTEN_ADDR` | `localhost:1325` | Alamat bind server |
-| `DATA_DIR` | `./data` | Isi file user |
-| `STATE_DIR` | `<DATA_DIR>-state` | Metadata, tombstone, share, riwayat versi. **Wajib beda dari DATA_DIR** |
-| `WEB_DIR` | `../web` | Aset web UI |
-| `NODRIVE_PASSWORD` | — | Password login; hanya dipakai saat state belum punya password |
-| `MAX_UPLOAD_BYTES` | `0` | `0` = tanpa batas |
-| `MAX_VERSIONS_PER_FILE` | `100` | Batas versi per path; `0` = tanpa batas |
-| `LOGIN_RATE_LIMIT` | bawaan app | Batas percobaan login |
-| `NODRIVE_PUBLIC_URL` | — | URL publik, untuk Office editing |
-| `COLLABORA_URL` | — | Collabora/WOPI, opsional |
+| `LISTEN_ADDR` | `localhost:1325` | Server bind address |
+| `DATA_DIR` | `./data` | User file contents |
+| `STATE_DIR` | `<DATA_DIR>-state` | Metadata, tombstones, shares, version history. **Must differ from `DATA_DIR`** |
+| `WEB_DIR` | `../web` | Web UI assets |
+| `NODRIVE_PASSWORD` | — | Login password; only used when the state has no password yet |
+| `MAX_UPLOAD_BYTES` | `0` | `0` = unlimited |
+| `MAX_VERSIONS_PER_FILE` | `100` | Version cap per path; `0` = unlimited |
+| `LOGIN_RATE_LIMIT` | app default | Login attempt limit |
+| `NODRIVE_PUBLIC_URL` | — | Public URL, used for Office editing |
+| `COLLABORA_URL` | — | Collabora/WOPI, optional |
 
-Password di state yang sudah ada tidak berubah saat env diganti.
+Passwords already stored in the state are not changed when the env var changes.
 
-## Keamanan
+## Security
 
-- Deployment tanpa interaksi **wajib** memakai password acak kuat dari secret env/file yang tidak
-  masuk source control. File env `0600`, root-owned.
-- **Jangan gunakan `AUTH_ENABLED=false`**: nilai itu menonaktifkan otorisasi.
-- Bind default `127.0.0.1`; jangan buka port server langsung ke internet — pakai reverse proxy HTTPS.
-- Backup tetap terenkripsi dan off-host.
-- Model ancaman lengkap: [`security.md`](security.md).
+- Unattended deployments **must** use a strong random password from a secret env/file that is never
+  committed. The env file is `0600`, root-owned.
+- **Never set `AUTH_ENABLED=false`**: that value disables authorization.
+- The default bind is `127.0.0.1`; do not expose the server port directly to the internet — use an
+  HTTPS reverse proxy.
+- Keep backups encrypted and off-host.
+- Full threat model: [`security.md`](security.md).
 
-## Backup dan restore
+## Backup and restore
 
-Hentikan penulis (server) dulu, lalu:
+Stop the writer (the server) first, then:
 
 ```sh
 sudo deploy/backup.sh /var/backups/nodrive
@@ -200,21 +203,23 @@ sudo deploy/backup.sh /var/backups/nodrive
 .\deploy\backup.ps1 -OutDir D:\backups\nodrive
 ```
 
-- Enkripsi opsional via `NODRIVE_BACKUP_RECIPIENT` (GPG public key) atau
+- Optional encryption via `NODRIVE_BACKUP_RECIPIENT` (GPG public key) or
   `NODRIVE_BACKUP_PASSPHRASE_FILE`.
-- Arsip disertai sidecar `.sha256`.
-- Restore hanya ke direktori yang belum ada/kosong: `deploy/restore.sh`, `deploy/restore.ps1`.
-- Simpan salinan off-host; arsip di mesin yang sama bukan backup.
+- Each archive ships with a `.sha256` sidecar.
+- Restore only into a directory that does not exist or is empty: `deploy/restore.sh`,
+  `deploy/restore.ps1`.
+- Keep a copy off-host; an archive on the same machine is not a backup.
 
 ## Upgrade
 
 ```sh
 cd nodrive && git pull
-sudo ./scripts/install.sh     # rebuild binary + web, restart service
+sudo ./scripts/install.sh     # rebuild binary + web, restart the service
 ```
 
-Manual di server live: backup dulu, ganti `/opt/nodrive/nodrive-server` dan `/opt/nodrive/web`,
-lalu `sudo systemctl restart nodrive`. `data/` dan `state/` tidak disentuh. Verifikasi:
+Manual on a live server: back up first, replace `/opt/nodrive/nodrive-server` and
+`/opt/nodrive/web`, then `sudo systemctl restart nodrive`. `data/` and `state/` are untouched.
+Verify:
 
 ```sh
 curl -s http://127.0.0.1:1325/api/config
@@ -222,26 +227,28 @@ curl -s http://127.0.0.1:1325/api/config
 
 ## Desktop client
 
-Installer Windows di halaman **[Releases](https://git.miraya.my.id/kmzway000/nodrive/releases)** (v0.1.0):
+Windows installers are on the **[Releases](https://git.miraya.my.id/kmzway000/nodrive/releases)**
+page (v0.1.0):
 
-| File | Isi |
+| File | Contents |
 | --- | --- |
-| `NoDrive.exe` | Portable, tanpa instalasi |
-| `NoDrive_0.1.0_x64-setup.exe` | Installer NSIS (per-user) |
-| `NoDrive_0.1.0_x64_en-US.msi` | Installer MSI |
-| `SHA256SUMS-windows.txt` | Checksum |
+| `NoDrive.exe` | Portable, no installation |
+| `NoDrive_0.1.0_x64-setup.exe` | NSIS installer (per-user) |
+| `NoDrive_0.1.0_x64_en-US.msi` | MSI installer |
+| `SHA256SUMS-windows.txt` | Checksums |
 
-Linux: `dist/nodrive` (portable) atau paket `.deb` / `.rpm` dari `scripts/build-client-linux.sh`.
-macOS: build sendiri via `npm run tauri -- build` (butuh Xcode Command Line Tools).
+Linux: `dist/nodrive` (portable) or the `.deb` / `.rpm` packages from
+`scripts/build-client-linux.sh`.
+macOS: build it yourself with `npm run tauri -- build` (needs Xcode Command Line Tools).
 
-Setelah terpasang: isi URL server (`https://drive.example.com` atau `http://localhost:1325`),
-folder sync lokal, dan password. Sync berjalan dua arah.
+After installing: enter the server URL (`https://drive.example.com` or `http://localhost:1325`),
+the local sync folder, and the password. Sync runs in both directions.
 
-Installer dari CI belum ditandatangani, jadi SmartScreen bisa memperingatkan. Untuk menandatangani,
-setel `NODRIVE_SIGN_CERT_SHA1` lalu jalankan `npm run sign:windows` di `desktop-tauri`
-(lihat [`desktop-tauri/README.md`](desktop-tauri/README.md)).
+CI-built installers are unsigned, so SmartScreen may warn. To sign them, set
+`NODRIVE_SIGN_CERT_SHA1` and run `npm run sign:windows` in `desktop-tauri`
+(see [`desktop-tauri/README.md`](desktop-tauri/README.md)).
 
-## Build dari source
+## Build from source
 
 Server (Go 1.22+):
 
@@ -250,7 +257,7 @@ cd server
 go build ./... && go vet ./... && go test ./...
 ```
 
-Lokal dengan password dari `.env`:
+Local run with the password from `.env`:
 
 ```powershell
 cd server
@@ -263,35 +270,35 @@ Desktop client:
 cd desktop-tauri
 npm install
 npm run tauri dev          # dev
-.\scripts\build-client.ps1 # artefak Windows ke dist\
+.\scripts\build-client.ps1 # Windows artifacts into dist\
 ```
 
-Linux: `./scripts/build-client-linux.sh` (hasil di `dist/`: binary, `.deb`, `.rpm`).
+Linux: `./scripts/build-client-linux.sh` (output in `dist/`: binary, `.deb`, `.rpm`).
 
-Artefak dirilis otomatis lewat GitHub Actions `.github/workflows/windows-client.yml`: jalankan
-workflow manual, atau push tag `v*` untuk melampirkan installer ke draft release. Workflow yang sama
-membangun binary server Linux `amd64`/`arm64` untuk `NODRIVE_BINARY_URL`.
+Release artifacts are produced by the workflow in `.github/workflows/windows-client.yml`: trigger
+it manually, or push a `v*` tag to attach the installers to the release. The same workflow builds the
+Linux server binaries for `amd64`/`arm64` used by `NODRIVE_BINARY_URL`.
 
 ## Troubleshooting
 
-| Gejala | Sebab / solusi |
+| Symptom | Cause / fix |
 | --- | --- |
-| Endpoint baru balas `404` | Binary Go lama; restart service setelah upgrade |
-| `address already in use` | Port terpakai: `ss -ltnp \| grep 1325` (Linux), `Get-NetTCPConnection -LocalPort 1325` (Windows) |
-| Web UI kosong / 404 di `/` | `WEB_DIR` salah atau `index.html` tidak ada |
-| Upload besar gagal setelah proxy | `client_max_body_size 0` + `proxy_request_buffering off` di Nginx |
-| Login ditolak setelah ganti password | Password state sudah tersimpan; hapus state hanya jika sengaja reset |
-| Client desktop menampilkan error lama | Client lama; rebuild/install ulang |
-| Server tidak mau start | `journalctl -u nodrive -n 50` (Linux), `%LOCALAPPDATA%\NoDrive` + Task Scheduler (Windows) |
-| Restore gagal | Direktori tujuan harus belum ada/kosong; hentikan server dulu |
+| New endpoint returns `404` | Stale Go binary; restart the service after upgrading |
+| `address already in use` | Port taken: `ss -ltnp \| grep 1325` (Linux), `Get-NetTCPConnection -LocalPort 1325` (Windows) |
+| Empty web UI / `404` at `/` | Wrong `WEB_DIR` or missing `index.html` |
+| Large upload fails behind a proxy | `client_max_body_size 0` + `proxy_request_buffering off` in Nginx |
+| Login rejected after changing the password | The password is already stored in state; delete state only if you mean to reset |
+| Desktop client shows an old error | Stale client; rebuild or reinstall |
+| Server will not start | `journalctl -u nodrive -n 50` (Linux), `%LOCALAPPDATA%\NoDrive` + Task Scheduler (Windows) |
+| Restore fails | Destination must not exist or must be empty; stop the server first |
 
-## Komponen dan dokumen
+## Components and docs
 
-- `server/` — API dan storage Go tanpa dependency eksternal.
-- `web/` — web UI statis tanpa proses build.
+- `server/` — Go API and storage, no external dependencies.
+- `web/` — static web UI, no build step.
 - `desktop-tauri/` — desktop client, Tauri 2 + Rust + TypeScript.
-- Office editing opsional: Collabora via Docker Compose profile `office`; butuh HTTPS dan hostname
-  editor terpisah. Lihat [`setup.md`](setup.md).
-- [`setup.md`](setup.md) — instalasi, upgrade, HTTPS, restore.
+- Optional Office editing: Collabora via the Docker Compose `office` profile; needs HTTPS and a
+  separate editor hostname. See [`setup.md`](setup.md).
+- [`setup.md`](setup.md) — install, upgrade, HTTPS, restore.
 - [`agents.md`](agents.md), [`design.md`](design.md), [`rules.md`](rules.md), [`api.md`](api.md),
   [`sync.md`](sync.md), [`security.md`](security.md), [`testing.md`](testing.md).
