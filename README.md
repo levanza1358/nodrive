@@ -50,7 +50,7 @@ Script installer menangani binary, aset web, password, service (systemd/launchd)
 ### Linux (systemd)
 
 ```sh
-git clone --depth 1 https://github.com/levanza1358/nodrive.git
+git clone --depth 1 https://git.miraya.my.id/kmzway000/nodrive.git
 cd nodrive
 sudo ./scripts/install.sh
 ```
@@ -60,7 +60,7 @@ Selesai. Server berjalan di `http://127.0.0.1:1325`, unit `nodrive` aktif dan au
 Tanpa Go di server, pakai binary rilis (aset web tetap dari checkout):
 
 ```sh
-sudo NODRIVE_BINARY_URL=https://github.com/levanza1358/nodrive/releases/download/v0.1.0/nodrive-server-linux-amd64 \
+sudo NODRIVE_BINARY_URL=https://git.miraya.my.id/kmzway000/nodrive/releases/download/v0.1.0/nodrive-server-linux-amd64 \
   ./scripts/install.sh --password-file /root/nodrive-pass
 ```
 
@@ -89,7 +89,7 @@ sudo ./scripts/install.sh --uninstall --purge # data dihapus
 ### macOS (launchd)
 
 ```sh
-git clone --depth 1 https://github.com/levanza1358/nodrive.git
+git clone --depth 1 https://git.miraya.my.id/kmzway000/nodrive.git
 cd nodrive
 ./scripts/install.sh
 ```
@@ -100,7 +100,7 @@ data di `~/.local/share/nodrive`. Tidak butuh `sudo`. Log: `~/.local/opt/nodrive
 ### Windows (PowerShell)
 
 ```powershell
-git clone --depth 1 https://github.com/levanza1358/nodrive.git
+git clone --depth 1 https://git.miraya.my.id/kmzway000/nodrive.git
 cd nodrive
 powershell -ExecutionPolicy Bypass -File .\scripts\install.ps1
 ```
@@ -222,7 +222,7 @@ curl -s http://127.0.0.1:1325/api/config
 
 ## Desktop client
 
-Installer Windows di halaman **[Releases](https://github.com/levanza1358/nodrive/releases)** (v0.1.0):
+Installer Windows di halaman **[Releases](https://git.miraya.my.id/kmzway000/nodrive/releases)** (v0.1.0):
 
 | File | Isi |
 | --- | --- |

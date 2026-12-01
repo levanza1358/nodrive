@@ -10,7 +10,7 @@ PASSWORD=""
 NO_SERVICE=0
 UNINSTALL=0
 PURGE=0
-REPO="${NODRIVE_REPO:-https://github.com/levanza1358/nodrive.git}"
+REPO="${NODRIVE_REPO:-https://git.miraya.my.id/kmzway000/nodrive.git}"
 REF="${NODRIVE_REF:-master}"
 
 usage() {
@@ -28,7 +28,7 @@ Pemakaian: install.sh [opsi]
   -h, --help        Bantuan ini
 
 Env:
-  NODRIVE_REPO       URL git (default https://github.com/levanza1358/nodrive.git)
+  NODRIVE_REPO       URL git (default https://git.miraya.my.id/kmzway000/nodrive.git)
   NODRIVE_REF        Branch/tag (default master)
   NODRIVE_SRC        Pakai checkout lokal ini, jangan clone
   NODRIVE_BINARY_URL URL binary prebuilt bila Go tidak tersedia

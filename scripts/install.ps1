@@ -17,7 +17,7 @@ param(
   [string]$PasswordFile,
   [string]$BinaryPath,
   [string]$BinaryUrl,
-  [string]$Repo = 'https://github.com/levanza1358/nodrive.git',
+  [string]$Repo = 'https://git.miraya.my.id/kmzway000/nodrive.git',
   [string]$Ref = 'master',
   [switch]$NoTask,
   [switch]$Uninstall,
