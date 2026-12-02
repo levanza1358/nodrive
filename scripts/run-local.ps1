@@ -1,6 +1,9 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-Get-Content (Join-Path $root ".env") | Where-Object { $_ -match '^([^#=]+)=(.*)$' } | ForEach-Object { Set-Item "Env:$($Matches[1])" $Matches[2] }
+$dotenv = Join-Path $root ".env"
+if (Test-Path $dotenv) {
+    Get-Content $dotenv | Where-Object { $_ -match '^([^#=]+)=(.*)$' } | ForEach-Object { Set-Item "Env:$($Matches[1])" $Matches[2] }
+}
 $env:LISTEN_ADDR = "localhost:1325"
 $env:DATA_DIR = Join-Path $root "data"
 $env:STATE_DIR = Join-Path $root "state"

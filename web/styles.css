@@ -332,7 +332,7 @@ dialog::backdrop { background: color-mix(in srgb, var(--sidebar) 58%, transparen
 .context-menu button.danger:hover { background: color-mix(in srgb, var(--danger) 9%, transparent); }
 .context-menu button .cm-ic { display: inline-grid; width: 16px; place-items: center; color: var(--muted); }
 .context-menu button.danger .cm-ic { color: var(--danger); }
-.context-menu button .cm-ic .ic { width: 15px; height: 15px; }
+.context-menu button .cm-ic .ic, .context-menu button .cm-ic img { width: 15px; height: 15px; }
 .context-menu button kbd { margin-left: auto; color: var(--muted); font: 12px/1 inherit; font-variant-numeric: tabular-nums; }
 .context-menu hr { margin: 4px 6px; border: 0; border-top: 1px solid var(--line); }
 
