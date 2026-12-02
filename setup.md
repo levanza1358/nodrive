@@ -113,6 +113,30 @@ before starting it. If the service fails to start, restore the `.bak` binary and
 `state.json.bak`, then start again. Never restore a backup over a running
 server.
 
+## Bundled spreadsheet editor (GridCraft)
+
+`web/office/gridcraft/` holds the GridCraft web build, a static wasm site that
+ships with the web UI, so nothing has to be installed or started. Deploying the
+directory is enough: the server then reports `capabilities.spreadsheet_editor`
+in `/api/config` and the file menu offers **Edit in GridCraft** on `.xlsx`.
+
+It is framed same-origin at `/office/gridcraft/?host=parent`; the page sends the
+workbook over `postMessage` and uploads what the editor saves through
+`/api/files/upload`, so saves appear in the version history like any other
+upload. Responses under `/office/` therefore keep `X-Frame-Options: SAMEORIGIN`
+and a CSP allowing wasm, while the rest of the app keeps `DENY`.
+
+Two reverse proxy settings matter for the 39 MB wasm bundle:
+
+- `application/wasm` in `gzip_types` (nginx omits it by default) — otherwise
+  every visit downloads the whole file.
+- Do not override `Cache-Control` for `/office/*.wasm` and `*.js`; the server
+  marks the hashed bundles `immutable`.
+
+Upgrading GridCraft means replacing the directory with a newer
+`gridcraft-web-<version>.zip` release and keeping `index.html` at the root; the
+asset names carry content hashes, so browsers pick the new build up at once.
+
 ## Optional Office editing (Docker Compose)
 
 Office editing uses Collabora Online with WOPI. Configure `NODRIVE_PUBLIC_URL`

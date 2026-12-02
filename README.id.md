@@ -290,6 +290,9 @@ membangun binary server Linux `amd64`/`arm64` untuk `NODRIVE_BINARY_URL`.
 - `server/` — API dan storage Go tanpa dependency eksternal.
 - `web/` — web UI statis tanpa proses build.
 - `desktop-tauri/` — desktop client, Tauri 2 + Rust + TypeScript.
+- Editing spreadsheet: file `.xlsx` dibuka di editor [GridCraft](https://github.com/storytold/gridcraft)
+  yang dibundel di `web/office/gridcraft/` dan menyimpan lewat jalur upload biasa, jadi setiap save
+  menjadi versi baru. Ikut dengan web UI, tanpa service tambahan.
 - Office editing opsional: Collabora via Docker Compose profile `office`; butuh HTTPS dan hostname
   editor terpisah. Lihat [`setup.md`](setup.md).
 - [`setup.md`](setup.md) — instalasi, upgrade, HTTPS, restore.

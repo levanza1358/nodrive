@@ -7,7 +7,7 @@ Base URL: `/api`. Unless marked public, endpoints require `Authorization: Bearer
 - `POST /login` — body `{"password":"..."}`; returns `{"token":"...","expires_in":86400}`.
 - `POST /password` — authenticated; body `{"current_password":"...","new_password":"..."}`; persists the new login password.
 - `GET /health` — public health check: `{"status":"ok","version":"0.1.0"}`.
-- `GET /config` — public client configuration and capability flags, including `version`; the web sidebar shows it.
+- `GET /config` — public client configuration and capability flags, including `version`; the web sidebar shows it. `capabilities.spreadsheet_editor` is true only when `WEB_DIR/office/gridcraft/index.html` exists, i.e. when the bundled editor was deployed; the web client offers "Edit in GridCraft" for `.xlsx` files only then.
 - `GET /security` — authenticated; returns `{"login_rate_limit":5,"default_login_rate_limit":5}`.
 - `POST /security` — authenticated; body `{"login_rate_limit":0}`; `0` disables the login block. The value persists in `state.json` and clears current counters.
 
