@@ -2836,6 +2836,8 @@ func (s *server) restoreSubtreeUnlocked(root string) error {
 }
 
 // purgeSubtreeUnlocked drops archived content for a recycled folder and its children.
+// The tombstones stay behind so syncing clients still learn about the removal; they carry no
+// versions anymore, which is how startup migration tells them apart from a legacy trash entry.
 func (s *server) purgeSubtreeUnlocked(root string) {
 	for path, st := range s.meta.Files {
 		if !st.Deleted || !st.Recycled || !subtreeOf(path, root) {
@@ -2897,9 +2899,24 @@ func (s *server) registerMissingDirectoriesUnlocked() {
 }
 
 func (s *server) migrateTrashUnlocked() {
+	// A tombstone says nothing about why the entry is gone: a row from before the recycle model
+	// and a folder emptied out of the bin look identical ("deleted, not recycled"). Archived
+	// content or the zero timestamp of a row written before deletion times were recorded tells
+	// them apart; emptying the bin leaves neither, since it drops the blobs and keeps the time.
+	// Without this guard an emptied trash refilled on every restart.
+	archived := map[string]bool{}
+	for path := range s.meta.Versions {
+		parts := strings.Split(path, "/")
+		for i := 1; i < len(parts); i++ {
+			archived[strings.Join(parts[:i], "/")] = true
+		}
+	}
 	explicitRoots := map[string]bool{}
 	for path, dir := range s.meta.Directories {
 		if dir.Deleted && !dir.Recycled {
+			if !archived[path] && !dir.ModifiedAt.IsZero() {
+				continue
+			}
 			dir.Recycled = true
 			dir.Explicit = s.deletedParent(path) == ""
 			s.meta.Directories[path] = dir

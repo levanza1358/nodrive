@@ -908,6 +908,44 @@ func TestTrashPurgeFolderDropsSubtreeArchives(t *testing.T) {
 	}
 }
 
+// An emptied trash must stay empty. Startup migration used to read the tombstone a purge leaves
+// behind ("deleted, not recycled") as an entry from before the recycle model existed, and put it
+// back in the bin on every boot.
+func TestTrashPurgeSurvivesRestart(t *testing.T) {
+	s, data, state := testServer(t)
+	call(s.v1Folder, "POST", "/api/v1/folders", `{"path":"test"}`)
+	request(s, "PUT", "/api/v1/files/test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	w := request(s, "PUT", "/api/v1/files/loose.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+
+	version := s.meta.Directories["test"].Version
+	r := httptest.NewRequest("DELETE", "/api/v1/folders?path=test", nil)
+	r.Header.Set("If-Match", `"`+version+`"`)
+	rec := httptest.NewRecorder()
+	s.v1Folder(rec, r)
+	if rec.Code != 200 {
+		t.Fatalf("folder delete failed: %d %s", rec.Code, rec.Body.String())
+	}
+	request(s, "DELETE", "/api/v1/files/loose.txt", nil, map[string]string{"If-Match": w.Header().Get("ETag")})
+
+	for _, path := range []string{"test", "loose.txt"} {
+		w = call(s.recycle, "DELETE", "/api/recycle?path="+path, "")
+		if w.Code != 200 {
+			t.Fatalf("purge %s failed: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+
+	for i := 0; i < 2; i++ {
+		s, err := newServerWithState(data, state)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w = call(s.recycle, "GET", "/api/recycle", "")
+		if !strings.Contains(w.Body.String(), `"files":[]`) {
+			t.Fatalf("restart %d resurrected trash: %s", i+1, w.Body.String())
+		}
+	}
+}
+
 func TestLegacyFolderWithoutDirectoryEntryGetsVersion(t *testing.T) {
 	t.Setenv("NODRIVE_PASSWORD", "test-password")
 	data, state := t.TempDir(), t.TempDir()
