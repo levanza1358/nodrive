@@ -25,7 +25,21 @@ if (parts.length !== 3 || parts.some(Number.isNaN)) {
   console.error(`Unsupported version "${current}"; expected major.minor.patch`);
   process.exit(1);
 }
-const next = [parts[0], parts[1], parts[2] + 1].join(".");
+// Every segment is a single digit (0-9); a full segment carries into the next one, so 1.0.9 becomes
+// 1.1.0 rather than 1.0.10.
+const nextParts = [...parts];
+for (let i = 2; i >= 0; i--) {
+  if (nextParts[i] < 9) {
+    nextParts[i] += 1;
+    break;
+  }
+  nextParts[i] = 0;
+  if (i === 0) {
+    console.error(`Cannot bump past ${current}: every segment is already 9`);
+    process.exit(1);
+  }
+}
+const next = nextParts.join(".");
 
 for (const file of files) {
   const text = readFileSync(file, "utf8");

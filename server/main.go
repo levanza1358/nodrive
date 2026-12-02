@@ -432,6 +432,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/api/config", s.config)
 	m.HandleFunc("/api/craft/editors", s.auth(s.craftEditors))
 	m.HandleFunc("/api/craft/install", s.auth(s.craftInstall))
+	m.HandleFunc("/api/craft/uninstall", s.auth(s.craftUninstall))
 	// A bundled editor may be vendored in WEB_DIR or installed into STATE_DIR at runtime, so it is
 	// served from its own handler instead of the web UI's static tree.
 	craft := s.craftAssets()

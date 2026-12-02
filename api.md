@@ -7,11 +7,17 @@ Base URL: `/api`. Unless marked public, endpoints require `Authorization: Bearer
 - `POST /login` — body `{"password":"..."}`; returns `{"token":"...","expires_in":86400}`.
 - `POST /password` — authenticated; body `{"current_password":"...","new_password":"..."}`; persists the new login password.
 - `GET /health` — public health check: `{"status":"ok","version":"X.Y.Z"}`, the release the binary was built from (`server/VERSION`).
-- `GET /config` — public client configuration and capability flags, including `version`; the web sidebar shows it. `capabilities.spreadsheet_editor` is true only when `WEB_DIR/office/gridcraft/index.html` exists, i.e. when the bundled editor was deployed; the web client offers "Edit in GridCraft" for `.xlsx` files only then.
+- `GET /config` — public client configuration and capability flags, including `version`; the web sidebar shows it. `capabilities.spreadsheet_editor` is true only when a GridCraft copy is installed (`WEB_DIR/office/gridcraft/index.html` or `STATE_DIR/office/gridcraft/index.html`); the web client offers "Edit in GridCraft" for `.xlsx` files only then. `word_processor_editor` and `presentation_editor` work the same way for WordCraft and DeckCraft.
 - `GET /security` — authenticated; returns `{"login_rate_limit":5,"default_login_rate_limit":5}`.
 - `POST /security` — authenticated; body `{"login_rate_limit":0}`; `0` disables the login block. The value persists in `state.json` and clears current counters.
 
 Login tokens are signed, expire after 24 hours, and are not JWTs. By default five failed logins from one **remote** address cause a one-minute block. Loopback clients (`127.0.0.1`, `::1`, `localhost`) are always exempt. The threshold can be changed at runtime through `POST /security` or at startup with `LOGIN_RATE_LIMIT`; `0` disables it.
+
+## Bundled editors (Craft)
+
+- `GET /craft/editors` — authenticated; `{"editors":[{"app","name","available_version","installed","location","version","installed_at","vendored"}],"state_dir":"..."}`. The location fields are present only when installed.
+- `POST /craft/install` — authenticated; body `{"app":"gridcraft"}`. Downloads the pinned upstream release, verifies its SHA256, extracts into `STATE_DIR/office/<app>`. Returns `{"status":"installed","location":"...","editors":[...]}`, or `already_installed`. `409 busy` while another install or uninstall runs, `502 install_failed` with the reason.
+- `POST /craft/uninstall` — authenticated; body `{"app":"gridcraft"}`. Deletes **both** copies (`WEB_DIR/office/<app>` and `STATE_DIR/office/<app>`), so nothing is left behind and a later install starts clean. Returns `{"status":"uninstalled","removed":["..."],"editors":[...]}`, or `not_installed` when there was nothing to remove. `409 busy` while another install or uninstall runs, `502 uninstall_failed` when a directory cannot be removed (e.g. the service user lacks write permission on a vendored `WEB_DIR` copy) — the error names the directory, and nothing is reported as removed for it.
 
 ## Office editor (optional)
 

@@ -725,6 +725,82 @@ func TestInstalledCraftIsServedAndReported(t *testing.T) {
 	}
 }
 
+func TestUninstallCraftRemovesEveryCopy(t *testing.T) {
+	web := t.TempDir()
+	t.Setenv("WEB_DIR", web)
+	s, _, state := testServer(t)
+	deploy := func(root, app string) string {
+		dir := filepath.Join(root, "office", app)
+		if err := os.MkdirAll(filepath.Join(dir, "assets"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		for name, body := range map[string]string{"index.html": "<!doctype html>", "assets/app-abc_bg.wasm": "wasm"} {
+			if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(name)), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return dir
+	}
+	// wordcraft sits in both roots, deckcraft only in STATE_DIR: the uninstall must not leave the
+	// shadowed copy behind, and must not touch the other app.
+	vendored := deploy(web, "wordcraft")
+	runtime := deploy(state, "wordcraft")
+	deck := deploy(state, "deckcraft")
+	uninstall := func(app string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		s.craftUninstall(w, httptest.NewRequest("POST", "/api/craft/uninstall", strings.NewReader(`{"app":"`+app+`"}`)))
+		return w
+	}
+	if w := uninstall("wordcraft"); w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"uninstalled"`) {
+		t.Fatalf("uninstall: %d %s", w.Code, w.Body.String())
+	}
+	for _, dir := range []string{vendored, runtime} {
+		if _, err := os.Stat(dir); err == nil {
+			t.Fatalf("%s survived the uninstall", dir)
+		}
+	}
+	if _, err := os.Stat(deck); err != nil {
+		t.Fatalf("uninstalling wordcraft deleted deckcraft: %v", err)
+	}
+	cw := httptest.NewRecorder()
+	s.config(cw, httptest.NewRequest("GET", "/api/config", nil))
+	var config struct {
+		Capabilities map[string]any `json:"capabilities"`
+	}
+	if err := json.Unmarshal(cw.Body.Bytes(), &config); err != nil {
+		t.Fatal(err)
+	}
+	if on, _ := config.Capabilities["word_processor_editor"].(bool); on {
+		t.Fatal("word_processor_editor still advertised after uninstall")
+	}
+	if on, _ := config.Capabilities["presentation_editor"].(bool); !on {
+		t.Fatal("uninstalling wordcraft dropped deckcraft's flag")
+	}
+	mux := s.routes()
+	served := func(target string) int {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+		return w.Code
+	}
+	if got := served("/office/deckcraft/"); got != 200 {
+		t.Fatalf("deckcraft stopped serving: %d", got)
+	}
+	if got := served("/office/wordcraft/"); got != 404 {
+		t.Fatalf("uninstalled wordcraft still served: %d", got)
+	}
+	if again := uninstall("wordcraft"); again.Code != 200 || !strings.Contains(again.Body.String(), `"status":"not_installed"`) {
+		t.Fatalf("second uninstall: %d %s", again.Code, again.Body.String())
+	}
+	if bad := uninstall("nosuchapp"); bad.Code != 400 {
+		t.Fatalf("unknown app: %d", bad.Code)
+	}
+	getW := httptest.NewRecorder()
+	s.craftUninstall(getW, httptest.NewRequest("GET", "/api/craft/uninstall", nil))
+	if getW.Code != 405 {
+		t.Fatalf("GET uninstall: %d", getW.Code)
+	}
+}
+
 func TestHealthReportsVersion(t *testing.T) {
 	s, _, _ := testServer(t)
 	w := httptest.NewRecorder()

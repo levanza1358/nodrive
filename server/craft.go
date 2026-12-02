@@ -140,6 +140,52 @@ func (s *server) craftInstall(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"status": "installed", "location": s.craftInstalledDir(c.App), "editors": s.craftStatus()})
 }
 
+// craftUninstall deletes every copy of the app, so Settings can go back to "Install" and a later
+// install starts clean. A failure to remove anything is reported instead of being swallowed: the
+// caller must never be told the editor is gone while files remain.
+func (s *server) craftUninstall(w http.ResponseWriter, r *http.Request) {
+	if r.Method != "POST" {
+		errorJSON(w, 405, "method_not_allowed", "POST required")
+		return
+	}
+	var in struct {
+		App string `json:"app"`
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&in) != nil {
+		errorJSON(w, 400, "invalid_json", "request must be JSON")
+		return
+	}
+	c, ok := craftFor(in.App)
+	if !ok {
+		errorJSON(w, 400, "unknown_app", "app must be gridcraft, wordcraft or deckcraft")
+		return
+	}
+	if !craftInstallMu.TryLock() {
+		errorJSON(w, 409, "busy", "an editor is being installed or removed right now")
+		return
+	}
+	defer craftInstallMu.Unlock()
+	removed := []string{}
+	for _, dir := range []string{
+		filepath.Join(getenv("WEB_DIR", "../web"), "office", c.App),
+		filepath.Join(s.stateDir, "office", c.App),
+	} {
+		if _, err := os.Lstat(dir); err != nil {
+			continue
+		}
+		if err := os.RemoveAll(dir); err != nil {
+			errorJSON(w, 502, "uninstall_failed", fmt.Errorf("cannot remove %s: %w", dir, err).Error())
+			return
+		}
+		removed = append(removed, dir)
+	}
+	if len(removed) == 0 {
+		writeJSON(w, 200, map[string]any{"status": "not_installed", "editors": s.craftStatus()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"status": "uninstalled", "removed": removed, "editors": s.craftStatus()})
+}
+
 func (s *server) installCraft(c craftApp) error {
 	base := filepath.Join(s.stateDir, "office")
 	if err := os.MkdirAll(base, 0700); err != nil {
