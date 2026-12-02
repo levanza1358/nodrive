@@ -946,6 +946,47 @@ func TestTrashPurgeSurvivesRestart(t *testing.T) {
 	}
 }
 
+// A recycled root left without archived content cannot be restored, so startup must drop it from
+// the bin instead of listing it forever.
+func TestTrashDropsRootsWithoutArchives(t *testing.T) {
+	t.Setenv("NODRIVE_PASSWORD", "test-password")
+	data, state := t.TempDir(), t.TempDir()
+	if err := os.MkdirAll(filepath.Join(data, "gone"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	raw, err := json.Marshal(metadata{
+		Files: map[string]fileState{
+			"gone/a.txt": {Version: "3", Deleted: true, Recycled: true, ModifiedAt: now},
+			"b.txt":      {Version: "4", Deleted: true, Recycled: true, Explicit: true, ModifiedAt: now},
+		},
+		Directories: map[string]directoryState{
+			"gone": {Version: "2", Deleted: true, Recycled: true, Explicit: true, ModifiedAt: now},
+		},
+		Versions: map[string][]versionEntry{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "state.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := newServerWithState(data, state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir := s.meta.Directories["gone"]; dir.Recycled || dir.Explicit || !dir.Deleted {
+		t.Fatalf("restorable-looking tombstone kept in bin: %#v", dir)
+	}
+	if st := s.meta.Files["b.txt"]; st.Recycled || st.Explicit || !st.Deleted {
+		t.Fatalf("archive-less file kept in bin: %#v", st)
+	}
+	if w := call(s.recycle, "GET", "/api/recycle", ""); !strings.Contains(w.Body.String(), `"files":[]`) {
+		t.Fatalf("trash not empty after migration: %s", w.Body.String())
+	}
+}
+
 func TestLegacyFolderWithoutDirectoryEntryGetsVersion(t *testing.T) {
 	t.Setenv("NODRIVE_PASSWORD", "test-password")
 	data, state := t.TempDir(), t.TempDir()

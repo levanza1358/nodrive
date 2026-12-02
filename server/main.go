@@ -2936,6 +2936,21 @@ func (s *server) migrateTrashUnlocked() {
 			s.meta.Files[path] = st
 		}
 	}
+	// Emptying the bin drops the blobs but keeps the tombstones and their deletion times. A root
+	// with a time but no archived content left cannot be restored, so it must leave the bin
+	// instead of being listed on every boot; rows without a time are legacy and handled above.
+	for path, dir := range s.meta.Directories {
+		if dir.Deleted && dir.Recycled && dir.Explicit && !dir.ModifiedAt.IsZero() && !archived[path] {
+			dir.Recycled, dir.Explicit = false, false
+			s.meta.Directories[path] = dir
+		}
+	}
+	for path, st := range s.meta.Files {
+		if st.Deleted && st.Recycled && st.Explicit && !st.ModifiedAt.IsZero() && len(s.meta.Versions[path]) == 0 {
+			st.Recycled, st.Explicit = false, false
+			s.meta.Files[path] = st
+		}
+	}
 }
 
 // deletedParent returns the nearest ancestor directory carrying a tombstone.
