@@ -446,7 +446,7 @@ fn delete_blocked(settings: &Settings) -> String {
     if !scan.failed.is_empty() || !scan.files.is_empty() {
         return String::new();
     }
-    delete_refusal(&scan, state.baseline.len(), false).unwrap_or_default()
+    delete_refusal(&scan, tracked_count(settings, &state), false).unwrap_or_default()
 }
 
 pub fn load() -> Runtime {
@@ -1067,8 +1067,30 @@ fn scan_local(settings: &Settings, root: &Path, shared: &Shared, app: &AppHandle
 // changed, or a restore that is still running all look exactly like "the user deleted everything".
 // Blocking costs one cycle; guessing wrong costs the data.
 struct DeleteAllowance {
-    blocked: bool,
+    // Why deletion is on hold, if it is. Kept as text so the log names the real cause instead of
+    // always blaming an unreadable folder.
+    blocked: Option<String>,
     left: usize,
+}
+
+// Only paths the current filters still cover can ever be deleted, so only those count as tracked.
+// Office lock files (`~$...`) once reached the baseline; counting them made the guard believe a
+// permanently empty folder was an unmounted drive and refuse every deletion forever.
+fn tracked_count(settings: &Settings, state: &SyncState) -> usize {
+    state
+        .baseline
+        .keys()
+        .filter(|path| is_included(settings, path))
+        .count()
+}
+
+// The entries tracked_count ignores are dead weight: nothing can ever delete them, so they would
+// keep the state file and every later count wrong. Dropping them here is the same rule, applied
+// once, so the baseline stops carrying paths the filters exclude.
+fn prune_baseline(settings: &Settings, state: &mut SyncState) -> bool {
+    let before = state.baseline.len();
+    state.baseline.retain(|path, _| is_included(settings, path));
+    state.baseline.len() != before
 }
 
 // None means "safe to mirror local deletions"; Some is why not. Kept separate from the logging so
@@ -1090,16 +1112,24 @@ fn delete_refusal(scan: &Scan, tracked: usize, confirmed_empty: bool) -> Option<
 
 impl DeleteAllowance {
     fn new(scan: &Scan, tracked: usize, confirmed_empty: bool) -> Self {
+        // The full reason goes to the log once; each held-back path only needs the short label.
+        let blocked = delete_refusal(scan, tracked, confirmed_empty).map(|_| {
+            String::from(if !scan.failed.is_empty() {
+                "Deletion refused: the local folder could not be read completely"
+            } else {
+                "Deletion refused: the sync folder is empty but files are still tracked"
+            })
+        });
         DeleteAllowance {
-            blocked: delete_refusal(scan, tracked, confirmed_empty).is_some(),
+            blocked,
             left: DELETE_BUDGET,
         }
     }
 
     // None is a yes. Some is the reason this path waits for a later cycle.
-    fn allow(&mut self) -> Option<&'static str> {
-        if self.blocked {
-            return Some("Deletion refused: the local folder could not be read completely");
+    fn allow(&mut self) -> Option<&str> {
+        if let Some(reason) = self.blocked.as_deref() {
+            return Some(reason);
         }
         if self.left == 0 {
             return Some("Deletion deferred: per-cycle limit reached, continuing next cycle");
@@ -1460,7 +1490,12 @@ pub fn reconcile(shared: &Shared, app: &AppHandle) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let token = login(&client, &settings.server_url, &password)?;
     let auth = format!("Bearer {token}");
-    let state = load_state(&settings)?;
+    let mut state = load_state(&settings)?;
+    // Repair state written by an older build that tracked paths today's filters exclude, so both
+    // reconcile paths below start from a baseline that matches what can actually be synced.
+    if prune_baseline(&settings, &mut state) {
+        save_state(&settings, &state)?;
+    }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     let do_full = state.cursor.is_empty() || state.last_full_sync_secs == 0
         || now.saturating_sub(state.last_full_sync_secs) >= 1800;
@@ -1576,7 +1611,7 @@ fn full_reconcile(
     if scan.failed.is_empty() {
         state.confirmed_empty = false;
     }
-    let mut deletes = deletes_for(&scan, state.baseline.len(), confirmed_empty, shared, app);
+    let mut deletes = deletes_for(&scan, tracked_count(settings, &state), confirmed_empty, shared, app);
     for key in keys.keys() {
         let l = local.get(key).cloned();
         let r = remote.get(key).cloned();
@@ -2054,7 +2089,7 @@ fn incremental_reconcile(
     if scan.failed.is_empty() {
         state.confirmed_empty = false;
     }
-    let mut deletes = deletes_for(&scan, state.baseline.len(), confirmed_empty, shared, app);
+    let mut deletes = deletes_for(&scan, tracked_count(settings, &state), confirmed_empty, shared, app);
     let to_remove: Vec<String> = state.baseline.keys()
         .filter(|k| !local.contains_key(*k) && !scan.unreadable.contains_key(*k) && is_included(settings, k))
         .cloned()
@@ -2966,7 +3001,7 @@ mod tests {
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         scan.failed.push(("SURAT KELUAR".into(), "denied".into()));
         assert!(delete_refusal(&scan, 1, false).is_some());
-        assert!(DeleteAllowance::new(&scan, 1, false).blocked);
+        assert!(DeleteAllowance::new(&scan, 1, false).blocked.is_some());
     }
 
     // An empty folder with tracked files is the unmounted-drive case, not a user cleanup.
@@ -2978,6 +3013,31 @@ mod tests {
         assert!(delete_refusal(&scan, 0, false).is_none());
     }
 
+    // Lock files left in the baseline must not keep the guard convinced the folder is unmounted:
+    // they never sync, so a folder that really was emptied would be refused forever.
+    #[test]
+    fn tracked_count_ignores_paths_the_filters_drop() {
+        let mut state = SyncState::default();
+        state.baseline.insert(
+            "~$data pekerja.xlsx".into(),
+            Baseline {
+                hash: "h".into(),
+                version: "1".into(),
+                path: "~$data pekerja.xlsx".into(),
+            },
+        );
+        state.baseline.insert(
+            "laporan/rekap.xlsx".into(),
+            Baseline {
+                hash: "h".into(),
+                version: "2".into(),
+                path: "laporan/rekap.xlsx".into(),
+            },
+        );
+        let settings = settings("http://localhost:1325", "/tmp");
+        assert_eq!(tracked_count(&settings, &state), 1);
+    }
+
     // The user confirmed the emptied folder, so the tracked files may follow it on the server.
     #[test]
     fn a_confirmed_empty_folder_permits_deletion() {
@@ -2987,7 +3047,7 @@ mod tests {
         let mut broken = Scan::default();
         broken.failed.push(("QUOTATION".into(), "denied".into()));
         assert!(delete_refusal(&broken, 3, true).is_some());
-        assert!(DeleteAllowance::new(&broken, 3, true).blocked);
+        assert!(DeleteAllowance::new(&broken, 3, true).blocked.is_some());
     }
 
     #[test]
@@ -2995,7 +3055,7 @@ mod tests {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         assert!(delete_refusal(&scan, 1, false).is_none());
-        assert!(!DeleteAllowance::new(&scan, 1, false).blocked);
+        assert!(DeleteAllowance::new(&scan, 1, false).blocked.is_none());
     }
 
     #[test]
