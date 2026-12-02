@@ -402,6 +402,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/api/v1/manifest", s.auth(s.manifest))
 	m.HandleFunc("/api/v1/changes", s.auth(s.changesV1))
 	m.HandleFunc("/api/v1/files/", s.auth(s.v1File))
+	m.HandleFunc("/api/v1/preview/", s.auth(s.previewEndpoint))
 	m.HandleFunc("/api/office/open", s.auth(s.officeOpen))
 	m.HandleFunc("/wopi/files/", s.wopiFile)
 	m.HandleFunc("/wopi/files", s.wopiFile)

@@ -287,6 +287,15 @@ dialog::backdrop { background: color-mix(in srgb, var(--sidebar) 58%, transparen
 .preview-body img { max-width: 100%; max-height: calc(88vh - 85px); height: auto; }
 .preview-body iframe { width: min(840px, 88vw); height: calc(88vh - 85px); border: 0; }
 .preview-body pre { width: 100%; max-height: calc(88vh - 85px); margin: 0; overflow: auto; white-space: pre-wrap; font-size: 13px; }
+.preview-body.preview-wide { place-items: start stretch; align-content: start; gap: 8px; }
+.preview-sheets { display: flex; flex-wrap: wrap; gap: 4px; }
+.preview-sheets button { min-height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font: inherit; font-size: 12px; font-weight: 600; }
+.preview-sheets button[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--text); }
+.preview-sheet { width: 100%; max-height: calc(88vh - 117px); overflow: auto; }
+.preview-sheet table { border-collapse: collapse; font-size: 12.5px; }
+.preview-sheet th, .preview-sheet td { max-width: 280px; padding: 4px 8px; border: 1px solid var(--line); text-align: left; vertical-align: top; white-space: pre-wrap; }
+.preview-sheet th { position: sticky; top: 0; background: var(--panel-soft); color: var(--muted); font-size: 11px; font-weight: 600; }
+.preview-more { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
 .editor-text { display: block; width: calc(100% - 32px); height: calc(100% - 112px); margin: 16px; padding: 12px; resize: none; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); font: 13px/1.6 Consolas, monospace; }
 .editor-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 16px; }
 
