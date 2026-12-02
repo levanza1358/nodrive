@@ -1,0 +1,2 @@
+# Vendored third-party web bundles stay byte-identical to their upstream release.
+web/office/** -text

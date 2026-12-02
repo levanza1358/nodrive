@@ -441,7 +441,7 @@ func webUI(dir string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		clean := path.Clean("/" + r.URL.Path)
 		if clean != "/" && clean != "/index.html" {
-			files.ServeHTTP(w, r)
+			serveEditorAsset(w, r, clean, files)
 			return
 		}
 		page, err := os.ReadFile(filepath.Join(dir, "index.html"))
@@ -484,10 +484,35 @@ func noStaleStatic(next http.Handler) http.Handler {
 	})
 }
 
-// headers sets baseline browser protections on every response.
+// serveEditorAsset serves the bundled Craft editor's hashed bundles. Their names already carry a
+// content hash, so they may be cached forever instead of revalidated on every visit; index.html
+// keeps the page-wide no-cache rule.
+func serveEditorAsset(w http.ResponseWriter, r *http.Request, clean string, files http.Handler) {
+	if !strings.HasPrefix(clean, "/office/") {
+		files.ServeHTTP(w, r)
+		return
+	}
+	if strings.HasSuffix(clean, ".wasm") || strings.HasSuffix(clean, ".js") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	}
+	files.ServeHTTP(w, r)
+}
+
+// headers sets baseline browser protections on every response. The bundled Craft editors under
+// /office/ are framed by the app itself and carry their own inline bootstrap script, so they opt
+// out of the frame and script rules; they are our own same-origin files, as trusted as app.js.
 func (s *server) headers(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if strings.HasPrefix(path.Clean("/"+r.URL.Path), "/office/") || r.URL.Path == "/office" {
+			// The bundled Craft editors are framed by the app itself, run their own inline bootstrap
+			// script and compile their wasm. They are the same same-origin files as app.js.
+			w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+			w.Header().Set("Referrer-Policy", "no-referrer")
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'self'")
+			next.ServeHTTP(w, r)
+			return
+		}
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		frameSrc := "'self' blob:"
@@ -527,6 +552,7 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 405, "method_not_allowed", "GET required")
 		return
 	}
+	_, gridErr := os.Stat(filepath.Join(getenv("WEB_DIR", "../web"), "office", "gridcraft", "index.html"))
 	writeJSON(w, 200, map[string]any{
 		"auth_enabled":     !strings.EqualFold(os.Getenv("AUTH_ENABLED"), "false"),
 		"max_upload_bytes": s.maxUpload,
@@ -544,6 +570,7 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 			"resumable_upload":      true,
 			"security_settings":     true,
 			"office_editor":         validHTTPSOrigin(s.collaboraURL) && validHTTPSOrigin(strings.TrimSpace(os.Getenv("NODRIVE_PUBLIC_URL"))),
+			"spreadsheet_editor":    gridErr == nil,
 		},
 	})
 }

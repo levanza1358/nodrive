@@ -14,6 +14,12 @@ server {
     # Set a byte value here and MAX_UPLOAD_BYTES to the same value to impose a cap.
     client_max_body_size 0;
 
+    # The bundled GridCraft editor ships a ~39 MB wasm bundle; gzip cuts it to about a third.
+    gzip on;
+    gzip_comp_level 5;
+    gzip_min_length 1024;
+    gzip_types application/wasm text/javascript text/css application/javascript application/json image/svg+xml image/x-icon;
+
     location / {
         proxy_pass http://127.0.0.1:1325;
         proxy_set_header Host $host;

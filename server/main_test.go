@@ -458,6 +458,76 @@ func TestConfigAdvertisesV1Capabilities(t *testing.T) {
 	}
 }
 
+// The bundled GridCraft editor is only offered when its static files were deployed next to index.html.
+func TestConfigAdvertisesSpreadsheetEditorOnlyWhenDeployed(t *testing.T) {
+	web := t.TempDir()
+	t.Setenv("WEB_DIR", web)
+	s, _, _ := testServer(t)
+	capability := func() bool {
+		w := httptest.NewRecorder()
+		s.config(w, httptest.NewRequest("GET", "/api/config", nil))
+		var config struct {
+			Capabilities map[string]any `json:"capabilities"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &config); err != nil {
+			t.Fatal(err)
+		}
+		on, _ := config.Capabilities["spreadsheet_editor"].(bool)
+		return on
+	}
+	if capability() {
+		t.Fatal("advertised without the editor files")
+	}
+	if err := os.MkdirAll(filepath.Join(web, "office", "gridcraft"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(web, "office", "gridcraft", "index.html"), []byte("<!doctype html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if !capability() {
+		t.Fatal("editor files present but not advertised")
+	}
+}
+
+// The editor is framed by the app, so its own responses must not forbid framing while the rest of
+// the server keeps refusing it.
+func TestEditorAssetsMayBeFramedAndCached(t *testing.T) {
+	web := t.TempDir()
+	t.Setenv("WEB_DIR", web)
+	editor := filepath.Join(web, "office", "gridcraft")
+	if err := os.MkdirAll(editor, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"index.html": "<!doctype html>", "app-hash_bg.wasm": "wasm"} {
+		if err := os.WriteFile(filepath.Join(editor, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(web, "index.html"), []byte("<!doctype html>"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, _, _ := testServer(t)
+	mux := s.routes()
+	get := func(target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+		return w
+	}
+	page := get("/office/gridcraft/")
+	if page.Code != 200 || page.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("editor page: %d %q", page.Code, page.Header().Get("X-Frame-Options"))
+	}
+	if !strings.Contains(page.Header().Get("Content-Security-Policy"), "wasm-unsafe-eval") {
+		t.Fatalf("editor page CSP cannot run wasm: %q", page.Header().Get("Content-Security-Policy"))
+	}
+	if wasm := get("/office/gridcraft/app-hash_bg.wasm"); wasm.Code != 200 || wasm.Header().Get("Content-Type") != "application/wasm" || !strings.Contains(wasm.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("wasm: %d %q %q", wasm.Code, wasm.Header().Get("Content-Type"), wasm.Header().Get("Cache-Control"))
+	}
+	if root := get("/"); root.Header().Get("X-Frame-Options") != "DENY" {
+		t.Fatalf("app page lost its frame denial: %q", root.Header().Get("X-Frame-Options"))
+	}
+}
+
 func TestHealthReportsVersion(t *testing.T) {
 	s, _, _ := testServer(t)
 	w := httptest.NewRecorder()
