@@ -1679,7 +1679,9 @@ fn full_reconcile(
                 );
             }
             (None, Some((p, _)), Some((_, r)), _, _) if !r.deleted => {
-                conflict(root, &p, shared, app)?;
+                if !conflict(root, &p, shared, app)? {
+                    continue;
+                }
                 download(
                     client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
                 )?;
@@ -1692,7 +1694,9 @@ fn full_reconcile(
                     if !is_precondition_failed(&error) {
                         return Err(error);
                     }
-                    conflict(root, &p, shared, app)?;
+                    if !conflict(root, &p, shared, app)? {
+                        continue;
+                    }
                     download(
                         client, auth, settings, root, &rp, &r, &mut state, key, shared, app, &limiter,
                     )?;
@@ -1707,18 +1711,23 @@ fn full_reconcile(
                 client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
             )?,
             (Some(_), Some((p, _)), Some((_, r)), true, true) if !r.deleted => {
-                conflict(root, &p, shared, app)?;
+                if !conflict(root, &p, shared, app)? {
+                    continue;
+                }
                 download(
                     client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
                 )?;
             }
             (Some(_), Some((p, _)), Some((_, r)), true, true) if r.deleted => {
-                conflict(root, &p, shared, app)?;
-                state.baseline.remove(key);
+                // Keeping the baseline entry makes the next cycle retry once the file is closed.
+                if conflict(root, &p, shared, app)? {
+                    state.baseline.remove(key);
+                }
             }
             (Some(_), Some((p, _)), None, true, true) => {
-                conflict(root, &p, shared, app)?;
-                state.baseline.remove(key);
+                if conflict(root, &p, shared, app)? {
+                    state.baseline.remove(key);
+                }
             }
             // Gone locally and already deleted on the server: nothing to send, just forget it.
             // Without this the stale baseline version survives and later triggers a 412 delete.
@@ -1862,8 +1871,10 @@ fn incremental_reconcile(
                             &local_path,
                             state.baseline.get(&key),
                             Some(&remote.hash),
-                        )? {
-                            conflict(root, &local_path, shared, app)?;
+                        )? && !conflict(root, &local_path, shared, app)?
+                        {
+                            // The local copy is open: leave it alone and retry the whole path.
+                            continue;
                         }
                         download(
                             client, auth, settings, root, &ch.path, &remote, &mut state, &key,
@@ -1889,8 +1900,9 @@ fn incremental_reconcile(
                     // Only delete when the local bytes are still the synchronized ones; anything
                     // else means an edit that must survive the remote delete.
                     let locked = if local_conflicts_with_remote(root, &rel, baseline, None)? {
-                        conflict(root, &rel, shared, app)?;
-                        false
+                        // conflict() returning false means the file is open: its bytes are still
+                        // there, so treat the path as locked instead of lying about having saved it.
+                        !conflict(root, &rel, shared, app)?
                     } else if local_path.exists() {
                         match fs::remove_file(&local_path) {
                             Ok(()) => {
@@ -2040,7 +2052,9 @@ fn incremental_reconcile(
                 continue;
             }
             if let Some(r) = r_opt {
-                conflict(root, p, shared, app)?;
+                if !conflict(root, p, shared, app)? {
+                    continue;
+                }
                 let remote = Remote {
                     version: r.version.clone(),
                     hash: r.hash.clone(),
@@ -2368,12 +2382,31 @@ fn upload(
             .json::<UploadSession>()
             .map_err(body_error)?;
         let reporter = Reporter::new(shared, app, "Upload", p, session.offset, Some(size));
-        upload_resumable(c, a, s, file, &session, v, limiter, reporter)?
+        upload_resumable(c, a, s, file, &session, v, size, limiter, reporter)?
     };
-    if !uploaded.hash.eq_ignore_ascii_case(h) {
-        return Err(format!("Server hash mismatch: {p}"));
-    }
     let stored = server_path(&uploaded.path, p);
+    // The file changed while it was being sent: a save in progress, or a copy still growing. The
+    // server now holds the bytes it received, so record exactly that version. Never fail the cycle
+    // for one path: the next scan sees the settled content and uploads it whole.
+    if !uploaded.hash.eq_ignore_ascii_case(h) {
+        st.baseline.insert(
+            k.into(),
+            Baseline {
+                hash: uploaded.hash,
+                version: uploaded.version,
+                path: stored,
+            },
+        );
+        push(
+            shared,
+            app,
+            "Warning",
+            "Upload",
+            p,
+            "File changed while uploading; retrying next cycle",
+        );
+        return Ok(());
+    }
     st.baseline.insert(
         k.into(),
         Baseline {
@@ -2451,12 +2484,14 @@ fn upload_resumable(
     mut file: fs::File,
     session: &UploadSession,
     version: Option<&str>,
+    size: u64,
     limiter: &Arc<BandwidthLimiter>,
     mut reporter: Reporter,
 ) -> Result<Upload, String> {
-    let size = file.metadata().map_err(|e| e.to_string())?.len();
+    // The session was opened for the size declared above. Re-reading it here would let a file still
+    // being written change the Content-Range contract mid-transfer and fail the whole cycle.
     if session.offset > size {
-        return Err("Upload offset exceeds file size".into());
+        return Err("Upload offset exceeds declared size".into());
     }
     file.seek(SeekFrom::Start(session.offset))
         .map_err(|e| e.to_string())?;
@@ -2558,8 +2593,10 @@ fn download(
         offset = 0;
     }
     if offset > 0 && offset == r.size.max(0) as u64 {
-        if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&r.hash))? {
-            conflict(root, p, shared, app)?;
+        if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&r.hash))?
+            && !conflict(root, p, shared, app)?
+        {
+            return Ok(());
         }
         if let Err(e) = install_file(&part, &target) {
             push(
@@ -2606,7 +2643,11 @@ fn download(
     if response.headers().get(ETAG).and_then(|x| x.to_str().ok())
         != Some(&format!("\"{}\"", r.version))
     {
-        return Err(format!("ETag mismatch: {p}"));
+        // The file was replaced again between the manifest read and this request, so these bytes are
+        // already outdated. Retrying immediately can race forever on a file that keeps changing;
+        // skip the path and let a later cycle pick up the settled version.
+        push(shared, app, "Warning", "Download", p, "File changed on the server; retrying next cycle");
+        return Ok(());
     }
     let total = if r.size >= 0 {
         Some(r.size as u64)
@@ -2627,17 +2668,29 @@ fn download(
     )
     .map_err(|e| e.to_string())?;
     file.flush().map_err(|e| e.to_string())?;
-    if r.size >= 0 && fs::metadata(&part).map_err(|e| e.to_string())?.len() != r.size as u64 {
-        return Err(format!("Size mismatch: {p}"));
+    // A short or corrupt transfer is one path's problem, not the cycle's: drop the partial file so
+    // the next attempt downloads from zero, and let the rest of the cycle continue.
+    let complete = r.size >= 0 && fs::metadata(&part).map_err(|e| e.to_string())?.len() == r.size as u64;
+    if !complete {
+        let _ = fs::remove_file(&part);
+        push(shared, app, "Warning", "Download", p, "Transfer was incomplete; retrying next cycle");
+        return Ok(());
     }
     let actual = hash(&part).map_err(|e| e.to_string())?;
     if !actual.eq_ignore_ascii_case(&r.hash) {
-        return Err(format!("Hash mismatch: {p}"));
+        let _ = fs::remove_file(&part);
+        push(shared, app, "Warning", "Download", p, "Downloaded bytes did not match; retrying next cycle");
+        return Ok(());
     }
     // An edit may have landed while the transfer ran. Re-check right before replacing the file so
     // newer local bytes are preserved instead of being overwritten by this download.
-    if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&actual))? {
-        conflict(root, p, shared, app)?;
+    if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&actual))?
+        && !conflict(root, p, shared, app)?
+    {
+        // The file is open, so its local edit could not be moved aside. Keep the finished part: the
+        // next cycle checks it again and installs it as soon as the app releases the file.
+        push(shared, app, "Warning", "Download", p, "Local file is open; retrying next cycle");
+        return Ok(());
     }
     if let Err(e) = install_file(&part, &target) {
         push(
@@ -2900,10 +2953,10 @@ fn sanitize_machine(name: &str) -> String {
     }
 }
 
-fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<(), String> {
+fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<bool, String> {
     let source = safe(root, p)?;
     if !source.exists() {
-        return Ok(());
+        return Ok(true);
     }
     let stem = source
         .file_stem()
@@ -2935,7 +2988,9 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<()
                         p,
                         format!("File is open; cannot preserve a copy yet: {error}"),
                     );
-                    return Ok(());
+                    // false: the local bytes are still in place. The caller must not overwrite or
+                    // delete them; it skips this path and retries on a later cycle.
+                    return Ok(false);
                 }
                 return Err(error.to_string());
             }
@@ -2959,7 +3014,7 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<()
                 let _ = append_log(&item);
                 let _ = app.emit("state-changed", rt.snapshot.clone());
             }
-            return Ok(());
+            return Ok(true);
         }
     }
     Err("Cannot allocate conflict filename".into())
