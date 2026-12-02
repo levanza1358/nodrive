@@ -738,6 +738,16 @@ fn local_matches_hash(root: &Path, rel: &str, remote_hash: &str) -> bool {
         .unwrap_or(false)
 }
 
+// True when the incoming change only echoes the version this client just recorded, such as the
+// server's report for an upload whose file changed mid-transfer. Comparing versions instead of
+// bytes keeps the local edit from being mistaken for a competing writer.
+fn is_echo_of_recorded_version(baseline: Option<&Baseline>, version: &str) -> bool {
+    match baseline {
+        Some(b) => !b.hash.is_empty() && !b.version.is_empty() && b.version == version,
+        None => false,
+    }
+}
+
 fn percent_of(done: u64, total: Option<u64>) -> Option<u8> {
     total
         .filter(|t| *t > 0)
@@ -1865,6 +1875,11 @@ fn incremental_reconcile(
                                 path: ch.path.clone(),
                             },
                         );
+                    } else if is_echo_of_recorded_version(state.baseline.get(&key), &ch.version) {
+                        // The server is echoing the very version recorded a moment ago by an upload
+                        // whose file changed mid-transfer. The local bytes are newer than that
+                        // snapshot, so downloading or preserving them as a conflict would throw the
+                        // edit away. Leave the path for the upload pass to settle.
                     } else {
                         if local_conflicts_with_remote(
                             root,
@@ -3554,6 +3569,15 @@ mod tests {
         assert!(apply_conflict_choice(&root, "a.txt", "../escape.txt", "keep_mine").is_err());
         assert!(apply_conflict_choice(&root, "a.txt", "a (conflict dev 20260101-000000).txt", "bogus").is_err());
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn echo_of_the_recorded_version_is_not_a_remote_edit() {
+        let b = baseline("aaa", "v1", "a.txt");
+        assert!(is_echo_of_recorded_version(Some(&b), "v1"));
+        assert!(!is_echo_of_recorded_version(Some(&b), "v2"));
+        assert!(!is_echo_of_recorded_version(Some(&baseline("", "9", "a.txt")), "9"));
+        assert!(!is_echo_of_recorded_version(None, "v1"));
     }
 
     #[test]
