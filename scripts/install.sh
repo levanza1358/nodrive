@@ -3,7 +3,7 @@
 # Jalankan dari root repo (./scripts/install.sh) atau biarkan script meng-clone repo.
 set -eu
 
-VERSION="0.1.0"
+VERSION=""
 PORT=1325
 DIR=""
 PASSWORD=""
@@ -110,6 +110,10 @@ elif command -v git >/dev/null 2>&1; then
 fi
 if [ -n "$SRC" ] && [ ! -f "$SRC/server/go.mod" ]; then
 	die "$SRC bukan checkout NoDrive (server/go.mod tidak ada)"
+fi
+# The version the binary reports comes from server/VERSION, so the summary matches the build.
+if [ -n "$SRC" ] && [ -f "$SRC/server/VERSION" ]; then
+	VERSION=$(tr -d ' \t\r\n' < "$SRC/server/VERSION")
 fi
 
 # ---------- siapkan direktori ----------
@@ -230,7 +234,7 @@ done
 
 cat <<EOF
 
-NoDrive $VERSION terpasang.
+NoDrive ${VERSION:-unknown} terpasang.
 
   Direktori : $DIR
   Data      : $DATA_DIR

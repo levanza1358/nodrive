@@ -2,6 +2,7 @@ FROM golang:1.22-alpine AS build
 WORKDIR /src/server
 COPY server/go.mod ./
 COPY server/*.go ./
+COPY server/VERSION ./
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /nodrive-server .
 
 FROM alpine:3.20

@@ -88,6 +88,13 @@ curl --fail http://127.0.0.1:1325/api/config
 The supplied unit binds to loopback and uses systemd hardening. Logs are in the
 journal: `journalctl -u nodrive`.
 
+### Release version
+
+`server/VERSION` holds the single release number the binary embeds; `/api/health` and `/api/config`
+report it and the web sidebar shows it. `scripts/bump-version.mjs` (run by both client build scripts
+and by CI) raises it together with the client version, so the two never drift apart. Edit that file
+by hand only to correct a mistake.
+
 ### Upgrading a live installation
 
 ```bash

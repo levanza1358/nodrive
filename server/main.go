@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	_ "embed"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
@@ -30,9 +31,13 @@ import (
 const tokenLifetime = 24 * time.Hour
 const passwordIterations = 100000
 
-// buildVersion is overridable with -ldflags "-X main.buildVersion=…" so a deploy can stamp the
-// release it actually built; the default keeps a plain `go build` usable.
-var buildVersion = "0.1.0"
+//go:embed VERSION
+var versionFile string
+
+// buildVersion is the release reported by /api/health and /api/config. It is read from the VERSION
+// file in this directory, which scripts/bump-version.mjs keeps equal to the client version, so the
+// number moves with every release instead of sitting on a hardcoded constant.
+var buildVersion = strings.TrimSpace(versionFile)
 
 // 0 means no upload size limit. MAX_UPLOAD_BYTES can set a positive cap.
 const defaultMaxUpload int64 = 0

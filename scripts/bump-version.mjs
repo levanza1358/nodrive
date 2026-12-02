@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// Bumps the desktop client patch version in the three files that carry it, so installing a new
-// build never overwrites the previous one with the same version number. tauri.conf.json is the
-// source of truth: the other files are set to whatever it says plus one patch.
+// Bumps the patch version everywhere it is stored, so installing a new build never overwrites the
+// previous one with the same number. tauri.conf.json is the source of truth: the other files,
+// including the server's buildVersion, are set to whatever it says plus one patch.
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -66,3 +66,8 @@ if (cargoPattern.test(cargoText)) {
 }
 
 console.log(`Client version ${current} -> ${next}`);
+
+// The server reports the same release number, so a change that ships without a new client build
+// still moves /api/health and the version stamp in the UI forward.
+writeFileSync(join(root, "server/VERSION"), `${next}\n`);
+console.log(`Server version -> ${next}`);

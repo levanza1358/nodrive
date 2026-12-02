@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strconv"
 	"strings"
@@ -455,6 +456,9 @@ func TestConfigAdvertisesV1Capabilities(t *testing.T) {
 	}
 	if config.Version != buildVersion || config.Version == "" {
 		t.Fatalf("config version = %q, want %q", config.Version, buildVersion)
+	}
+	if !regexp.MustCompile(`^\d+\.\d+\.\d+$`).MatchString(config.Version) {
+		t.Fatalf("config version %q is not major.minor.patch", config.Version)
 	}
 }
 

@@ -1,2 +1,5 @@
 # Vendored third-party web bundles stay byte-identical to their upstream release.
 web/office/** -text
+
+# The release version is compared byte for byte by the build and the installers.
+server/VERSION -text

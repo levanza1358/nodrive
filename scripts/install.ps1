@@ -24,7 +24,8 @@ param(
   [switch]$Purge
 )
 $ErrorActionPreference = 'Stop'
-$Version = '0.1.0'
+# The binary reports server/VERSION, so read the same file instead of keeping a second copy here.
+$Version = ''
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $Dir) { $Dir = Join-Path $env:LOCALAPPDATA 'NoDrive' }
 $WebDir = Join-Path $Dir 'web'
@@ -57,6 +58,11 @@ elseif (Get-Command git -ErrorAction SilentlyContinue) {
   Log "meng-clone $Repo ($Ref)"
   & git clone --depth 1 --branch $Ref $Repo $tmp 2>$null
   if ($LASTEXITCODE -eq 0) { $src = $tmp }
+}
+
+if ($src) {
+  $versionFile = Join-Path $src 'server\VERSION'
+  if (Test-Path $versionFile) { $Version = (Get-Content -Raw $versionFile).Trim() }
 }
 
 New-Item -ItemType Directory -Force -Path $Dir, $WebDir, $DataDir, $StateDir | Out-Null
@@ -136,7 +142,7 @@ if ($ok) { Log "OK: http://127.0.0.1:$Port" } else { Write-Warning "peringatan: 
 
 @"
 
-NoDrive $Version terpasang.
+NoDrive $(if ($Version) { $Version } else { 'unknown' }) terpasang.
 
   Direktori : $Dir
   Data      : $DataDir
@@ -151,5 +157,5 @@ Hapus:           .\scripts\install.ps1 -Uninstall [-Purge]
 Langkah berikut:
   1. Pasang HTTPS reverse proxy (deploy/nginx.conf.example) sebelum dibuka ke internet.
   2. Jalankan backup berkala: deploy/backup.ps1 (lihat setup.md).
-  3. Desktop client: jalankan NoDrive_0.1.0_x64-setup.exe dari Releases, isi URL server + password.
+  3. Desktop client: jalankan NoDrive_<versi>_x64-setup.exe dari Releases, isi URL server + password.
 "@
