@@ -532,6 +532,194 @@ func TestEditorAssetsMayBeFramedAndCached(t *testing.T) {
 	}
 }
 
+// Each editor gets its own capability flag, and a copy dropped into WEB_DIR (a vendored deploy) or
+// into STATE_DIR (an install done from Settings) both count.
+func TestConfigAdvertisesEachCraftEditor(t *testing.T) {
+	web := t.TempDir()
+	t.Setenv("WEB_DIR", web)
+	s, _, state := testServer(t)
+	flags := func() map[string]bool {
+		w := httptest.NewRecorder()
+		s.config(w, httptest.NewRequest("GET", "/api/config", nil))
+		var config struct {
+			Capabilities map[string]any `json:"capabilities"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &config); err != nil {
+			t.Fatal(err)
+		}
+		out := map[string]bool{}
+		for k, v := range map[string]string{
+			"word_processor_editor": "wordcraft",
+			"presentation_editor":   "deckcraft",
+			"spreadsheet_editor":    "gridcraft",
+		} {
+			on, _ := config.Capabilities[k].(bool)
+			out[v] = on
+		}
+		return out
+	}
+	for app, on := range flags() {
+		if on {
+			t.Fatalf("%s advertised without files", app)
+		}
+	}
+	deploy := func(root, app string) {
+		dir := filepath.Join(root, "office", app)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("<!doctype html>"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deploy(web, "wordcraft")
+	deploy(state, "deckcraft")
+	deploy(state, "gridcraft")
+	for app, on := range flags() {
+		if !on {
+			t.Fatalf("%s installed but not advertised", app)
+		}
+	}
+	entries := map[string]map[string]any{}
+	for _, e := range s.craftStatus() {
+		entries[e["app"].(string)] = e
+	}
+	if !strings.HasPrefix(entries["deckcraft"]["location"].(string), state) {
+		t.Fatalf("deckcraft location = %v", entries["deckcraft"]["location"])
+	}
+	if entries["wordcraft"]["vendored"] != true {
+		t.Fatalf("wordcraft should be marked vendored")
+	}
+}
+
+// installCraft must reject a bundle whose checksum does not match, and extraction must strip the
+// release's top folder, write the marker and refuse paths that escape the target.
+func TestInstallCraftVerifiesAndExtracts(t *testing.T) {
+	web := t.TempDir()
+	t.Setenv("WEB_DIR", web)
+	s, _, state := testServer(t)
+	archive := func(members map[string]string) string {
+		file := filepath.Join(t.TempDir(), "bundle.zip")
+		f, err := os.Create(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		zw := zip.NewWriter(f)
+		for name, body := range members {
+			w, err := zw.Create(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := io.WriteString(w, body); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := zw.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		return file
+	}
+	root := "wordcraft-web-0.19.1/"
+	good := archive(map[string]string{
+		root + "index.html":           "<!doctype html>",
+		root + "assets/app-abc_bg.wasm": "wasm",
+	})
+	target := filepath.Join(state, "office", "wordcraft")
+	if err := os.MkdirAll(filepath.Dir(target), 0700); err != nil {
+		t.Fatal(err)
+	}
+	c := craftApp{App: "wordcraft", Name: "WordCraft", Version: "0.19.1"}
+	if err := extractCraft(good, target, c); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"index.html", "assets/app-abc_bg.wasm"} {
+		if _, err := os.Stat(filepath.Join(target, filepath.FromSlash(rel))); err != nil {
+			t.Fatalf("%s missing: %v", rel, err)
+		}
+	}
+	if m := s.craftMarker(target); m.Version != "0.19.1" || m.InstalledAt == "" {
+		t.Fatalf("marker = %+v", m)
+	}
+	bad := archive(map[string]string{
+		root + "index.html":    "<!doctype html>",
+		root + "../../escape.txt": "no",
+	})
+	escapeTarget := filepath.Join(state, "office", "deckcraft")
+	before := len(s.craftStatus())
+	if err := extractCraft(bad, escapeTarget, craftApp{App: "deckcraft", Version: "0.20.0"}); err == nil {
+		t.Fatal("accepted an archive that escapes the install directory")
+	}
+	if _, err := os.Stat(filepath.Join(filepath.Dir(escapeTarget), "escape.txt")); err == nil {
+		t.Fatal("wrote outside the install directory")
+	}
+	if _, err := os.Stat(escapeTarget); err == nil {
+		t.Fatal("failed install left a target behind")
+	}
+	if len(s.craftStatus()) != before {
+		t.Fatal("failed install changed the reported editors")
+	}
+}
+
+// A bundle installed at runtime is served from STATE_DIR under /office/<app>/ in the same shape the
+// framed editor expects, and /api/craft/editors points Settings at the install directory.
+func TestInstalledCraftIsServedAndReported(t *testing.T) {
+	web := t.TempDir()
+	t.Setenv("WEB_DIR", web)
+	s, _, state := testServer(t)
+	editor := filepath.Join(state, "office", "deckcraft")
+	if err := os.MkdirAll(filepath.Join(editor, "assets"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{"index.html": "<!doctype html>", "assets/app-abc_bg.wasm": "wasm"} {
+		if err := os.WriteFile(filepath.Join(editor, filepath.FromSlash(name)), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mux := s.routes()
+	get := func(target string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, httptest.NewRequest("GET", target, nil))
+		return w
+	}
+	if redirect := get("/office/deckcraft"); redirect.Code != http.StatusMovedPermanently {
+		t.Fatalf("bare app path: %d", redirect.Code)
+	}
+	page := get("/office/deckcraft/")
+	if page.Code != 200 || page.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("editor page: %d %q", page.Code, page.Header().Get("X-Frame-Options"))
+	}
+	wasm := get("/office/deckcraft/assets/app-abc_bg.wasm")
+	if wasm.Code != 200 || wasm.Header().Get("Content-Type") != "application/wasm" || !strings.Contains(wasm.Header().Get("Cache-Control"), "immutable") {
+		t.Fatalf("wasm: %d %q %q", wasm.Code, wasm.Header().Get("Content-Type"), wasm.Header().Get("Cache-Control"))
+	}
+	if missing := get("/office/wordcraft/"); missing.Code != 404 {
+		t.Fatalf("uninstalled editor served: %d", missing.Code)
+	}
+
+	w := httptest.NewRecorder()
+	s.craftEditors(w, httptest.NewRequest("GET", "/api/craft/editors", nil))
+	var body struct {
+		Editors []map[string]any `json:"editors"`
+		State   string           `json:"state_dir"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.State != state {
+		t.Fatalf("state_dir = %q, want %q", body.State, state)
+	}
+	for _, e := range body.Editors {
+		installed := e["installed"].(bool)
+		if e["app"] == "deckcraft" && (!installed || e["location"] != editor) {
+			t.Fatalf("deckcraft status = %v", e)
+		}
+		if e["app"] != "deckcraft" && installed {
+			t.Fatalf("%v reported installed", e["app"])
+		}
+	}
+}
+
 func TestHealthReportsVersion(t *testing.T) {
 	s, _, _ := testServer(t)
 	w := httptest.NewRecorder()

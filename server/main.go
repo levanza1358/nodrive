@@ -430,6 +430,13 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/api/public/share/", s.publicShare)
 	m.HandleFunc("/api/sync/changes", s.auth(s.changes))
 	m.HandleFunc("/api/config", s.config)
+	m.HandleFunc("/api/craft/editors", s.auth(s.craftEditors))
+	m.HandleFunc("/api/craft/install", s.auth(s.craftInstall))
+	// A bundled editor may be vendored in WEB_DIR or installed into STATE_DIR at runtime, so it is
+	// served from its own handler instead of the web UI's static tree.
+	craft := s.craftAssets()
+	m.Handle("/office/", craft)
+	m.Handle("/office", craft)
 	web := getenv("WEB_DIR", "../web")
 	if _, e := os.Stat(filepath.Join(web, "index.html")); e == nil {
 		m.Handle("/", noStaleStatic(webUI(web)))
@@ -557,7 +564,7 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 405, "method_not_allowed", "GET required")
 		return
 	}
-	_, gridErr := os.Stat(filepath.Join(getenv("WEB_DIR", "../web"), "office", "gridcraft", "index.html"))
+	apps := s.craftApps()
 	writeJSON(w, 200, map[string]any{
 		"auth_enabled":     !strings.EqualFold(os.Getenv("AUTH_ENABLED"), "false"),
 		"max_upload_bytes": s.maxUpload,
@@ -575,7 +582,9 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 			"resumable_upload":      true,
 			"security_settings":     true,
 			"office_editor":         validHTTPSOrigin(s.collaboraURL) && validHTTPSOrigin(strings.TrimSpace(os.Getenv("NODRIVE_PUBLIC_URL"))),
-			"spreadsheet_editor":    gridErr == nil,
+			"spreadsheet_editor":    apps["gridcraft"],
+			"word_processor_editor": apps["wordcraft"],
+			"presentation_editor":   apps["deckcraft"],
 		},
 	})
 }
