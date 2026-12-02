@@ -748,6 +748,13 @@ fn is_echo_of_recorded_version(baseline: Option<&Baseline>, version: &str) -> bo
     }
 }
 
+// A download is complete when the bytes on disk match the expected length. The expected length is
+// only known when the manifest carried one; a change row reports size -1 because the server does
+// not repeat it, so any finished body is accepted and the hash comparison decides.
+fn transfer_is_complete(expected: i64, received: u64) -> bool {
+    expected < 0 || received == expected as u64
+}
+
 fn percent_of(done: u64, total: Option<u64>) -> Option<u8> {
     total
         .filter(|t| *t > 0)
@@ -2800,8 +2807,10 @@ fn download(
     .map_err(|e| e.to_string())?;
     file.flush().map_err(|e| e.to_string())?;
     // A short or corrupt transfer is one path's problem, not the cycle's: drop the partial file so
-    // the next attempt downloads from zero, and let the rest of the cycle continue.
-    let complete = r.size >= 0 && fs::metadata(&part).map_err(|e| e.to_string())?.len() == r.size as u64;
+    // the next attempt downloads from zero, and let the rest of the cycle continue. A change row
+    // carries no size (-1), so the length is only comparable when the caller knew it; the hash
+    // check below still rejects a truncated body in that case.
+    let complete = transfer_is_complete(r.size, fs::metadata(&part).map_err(|e| e.to_string())?.len());
     if !complete {
         let _ = fs::remove_file(&part);
         push(shared, app, "Warning", "Download", p, "Transfer was incomplete; retrying next cycle");
@@ -3179,6 +3188,15 @@ mod tests {
         ));
         fs::create_dir_all(&path).unwrap();
         path
+    }
+
+    #[test]
+    fn an_unknown_expected_size_does_not_reject_a_download() {
+        // A change row reports size -1; the body is accepted and the hash decides.
+        assert!(transfer_is_complete(-1, 0));
+        assert!(transfer_is_complete(-1, 4096));
+        assert!(transfer_is_complete(4096, 4096));
+        assert!(!transfer_is_complete(4096, 4095));
     }
 
     #[test]
