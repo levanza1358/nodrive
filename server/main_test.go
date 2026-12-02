@@ -530,6 +530,11 @@ func TestEditorAssetsMayBeFramedAndCached(t *testing.T) {
 	if root := get("/"); root.Header().Get("X-Frame-Options") != "DENY" {
 		t.Fatalf("app page lost its frame denial: %q", root.Header().Get("X-Frame-Options"))
 	}
+	// The theme bootstrap in index.html runs inline; without its hash the page flashes the wrong
+	// colours on every load.
+	if csp := get("/").Header().Get("Content-Security-Policy"); !strings.Contains(csp, "sha256-4CSI9ceHsCVvXWdqHyWKwhX4BMK4HWAukkhiSB4WQvk=") {
+		t.Fatalf("app page CSP does not allow the inline theme script: %q", csp)
+	}
 }
 
 // Each editor gets its own capability flag, and a copy dropped into WEB_DIR (a vendored deploy) or

@@ -535,7 +535,9 @@ func (s *server) headers(next http.Handler) http.Handler {
 			frameSrc += " " + origin
 			formAction += " " + origin
 		}
-		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; frame-src "+frameSrc+"; form-action "+formAction+"; frame-ancestors 'none'")
+		// The theme bootstrap is inline so the page does not flash the wrong colours before app.js
+		// runs; pinning its hash keeps that while still refusing any other inline script.
+		w.Header().Set("Content-Security-Policy", "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'sha256-4CSI9ceHsCVvXWdqHyWKwhX4BMK4HWAukkhiSB4WQvk='; frame-src "+frameSrc+"; form-action "+formAction+"; frame-ancestors 'none'")
 		next.ServeHTTP(w, r)
 	})
 }
