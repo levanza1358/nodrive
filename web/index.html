@@ -46,6 +46,7 @@
     <symbol id="i-alert" viewBox="0 0 16 16"><path d="M8 2.6 14.4 13.4H1.6Z"/><path d="M8 6.4v3.3M8 11.8h.01"/></symbol>
     <symbol id="i-info" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.9"/><path d="M8 7.3V11M8 4.9h.01"/></symbol>
     <symbol id="i-expand" viewBox="0 0 16 16"><path d="M9.4 2.4h4.2v4.2"/><path d="M6.6 13.6H2.4V9.4"/><path d="M13.6 2.4 9 7M2.4 13.6 7 9"/></symbol>
+    <symbol id="i-collapse" viewBox="0 0 16 16"><path d="M13.6 6.6h-4.2V2.4"/><path d="M2.4 9.4h4.2v4.2"/><path d="M13.4 2.6 9.2 6.8M2.6 13.4 6.8 9.2"/></symbol>
     <symbol id="i-external" viewBox="0 0 16 16"><path d="M12.8 9.2v3.2a2 2 0 0 1-2 2H4.6a2 2 0 0 1-2-2V6.2a2 2 0 0 1 2-2h3.2"/><path d="M9.6 2.4h4v4"/><path d="M13.4 2.6 7.8 8.2"/></symbol>
     <symbol id="i-shield" viewBox="0 0 16 16"><path d="M8 2 13 3.9v3.9c0 2.7-2 4.9-5 5.9-3-1-5-3.2-5-5.9V3.9Z"/><path d="m6.1 7.7 1.5 1.5 2.6-2.9"/></symbol>
   </svg>
@@ -121,9 +122,11 @@
     <div id="previewBody" class="preview-body"></div>
   </dialog>
   <dialog id="officeDialog" class="office-dialog">
-    <div class="dialog-head"><strong id="officeTitle">Editor</strong><div class="dialog-tools"><button id="officeFullscreen" class="icon-button" aria-label="Fullscreen" title="Fullscreen"><svg class="ic" aria-hidden="true"><use href="#i-expand"/></svg></button><button id="officeNewTab" class="icon-button" aria-label="Open in new tab" title="Open in new tab"><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg></button><button id="closeOffice" class="icon-button" aria-label="Close editor"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div></div>
-    <iframe id="officeFrame" title="Office editor" name="officeFrame" referrerpolicy="no-referrer"></iframe>
-    <form id="officeLaunch" method="post" target="officeFrame"></form>
+    <div id="officeShell">
+      <div class="dialog-head"><strong id="officeTitle">Editor</strong><div class="dialog-tools"><button id="officeFullscreen" class="icon-button" aria-label="Fullscreen" title="Fullscreen"><svg class="ic" aria-hidden="true"><use href="#i-expand"/></svg></button><button id="officeNewTab" class="icon-button" aria-label="Open in new tab" title="Open in new tab"><svg class="ic" aria-hidden="true"><use href="#i-external"/></svg></button><button id="closeOffice" class="icon-button" aria-label="Close editor"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div></div>
+      <iframe id="officeFrame" title="Office editor" name="officeFrame" referrerpolicy="no-referrer"></iframe>
+      <form id="officeLaunch" method="post" target="officeFrame"></form>
+    </div>
   </dialog>
   <dialog id="editorDialog">
     <div class="dialog-head"><strong id="editorTitle">Edit file</strong><button id="closeEditor" class="icon-button" aria-label="Close editor"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
