@@ -220,6 +220,13 @@ fn server_version(server_url: String) -> Option<String> {
     sync::server_version(&server_url)
 }
 
+// release_history feeds the settings changelog. The UI opens it on demand so an offline machine
+// only shows "unavailable" there instead of blocking the page.
+#[tauri::command]
+fn release_history() -> Result<Vec<update::ReleaseNote>, String> {
+    update::history()
+}
+
 #[tauri::command]
 fn reset_client(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, String> {
     sync::reset_to_factory()?;
@@ -739,6 +746,7 @@ pub fn run() {
             build_info,
             platform_info,
             server_version,
+            release_history,
             resolve_conflict,
             open_sync_folder,
             open_log

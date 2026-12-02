@@ -25,16 +25,32 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const DETACHED_PROCESS: u32 = 0x0000_0008;
 
 const FEED: &str = "https://git.miraya.my.id/api/v1/repos/kmzway000/nodrive/releases?limit=1";
+// The settings page lists the same feed; the release body is the changelog, so nothing has to be
+// maintained twice.
+const HISTORY: &str = "https://git.miraya.my.id/api/v1/repos/kmzway000/nodrive/releases?limit=20";
 
 // A build that fails to install must not be retried on the next tick: without this a broken asset
 // turns into an endless download loop that never leaves the user any better off.
 static ATTEMPTED: Mutex<Option<String>> = Mutex::new(None);
 
 #[derive(Deserialize)]
-struct Release {
+pub struct Release {
     tag_name: String,
     #[serde(default)]
     assets: Vec<Asset>,
+    #[serde(default)]
+    body: String,
+    #[serde(default)]
+    created_at: String,
+}
+
+// ReleaseNote is one entry of the settings changelog: the tag, its date, and the notes the release
+// carried. Everything here is untrusted text from the feed, so the UI escapes it.
+#[derive(serde::Serialize)]
+pub struct ReleaseNote {
+    version: String,
+    date: String,
+    notes: String,
 }
 
 #[derive(Deserialize)]
@@ -104,6 +120,32 @@ fn latest() -> Result<Release, String> {
         .map_err(|e| e.to_string())?;
     let list: Vec<Release> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
     list.into_iter().next().ok_or_else(|| "no release".to_string())
+}
+
+// history returns the changelog newest-first. A release without notes is dropped: an entry that
+// says nothing is noise, and the count of versions shown would be misleading anyway.
+pub fn history() -> Result<Vec<ReleaseNote>, String> {
+    let client = client(Duration::from_secs(10))?;
+    let body = client
+        .get(HISTORY)
+        .send()
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| e.to_string())?
+        .text()
+        .map_err(|e| e.to_string())?;
+    let list: Vec<Release> = serde_json::from_str(&body).map_err(|e| e.to_string())?;
+    Ok(notes(list))
+}
+
+fn notes(list: Vec<Release>) -> Vec<ReleaseNote> {
+    list.into_iter()
+        .filter(|r| !r.body.trim().is_empty())
+        .map(|r| ReleaseNote {
+            version: r.tag_name.trim().trim_start_matches('v').to_string(),
+            date: r.created_at.get(..10).unwrap_or("").to_string(),
+            notes: r.body.trim().to_string(),
+        })
+        .collect()
 }
 
 fn install(release: &Release, version: &str) -> Result<(), String> {
@@ -262,7 +304,24 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{newer, parse_checksums, parse_version};
+    use super::{notes, newer, parse_checksums, parse_version};
+
+    // A release without notes would render as an empty card, so it is dropped instead.
+    #[test]
+    fn changelog_keeps_only_releases_with_notes() {
+        let body = r#"[
+            {"tag_name":"v0.1.3","created_at":"2026-12-02T08:36:11Z","body":"Fix a.\r\n"},
+            {"tag_name":"v0.1.2","created_at":"2026-12-01T10:00:00Z","body":"   "},
+            {"tag_name":"v0.1.1","created_at":"2026-11-30T10:00:00Z","body":"Add b."}
+        ]"#;
+        let list: Vec<super::Release> = serde_json::from_str(body).unwrap();
+        let list = notes(list);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].version, "0.1.3");
+        assert_eq!(list[0].date, "2026-12-02");
+        assert_eq!(list[0].notes, "Fix a.");
+        assert_eq!(list[1].version, "0.1.1");
+    }
 
     #[test]
     fn versions_compare_numerically() {

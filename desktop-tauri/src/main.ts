@@ -57,6 +57,12 @@ type BuildInfo = {
   build: string;
 };
 
+type ReleaseNote = {
+  version: string;
+  date: string;
+  notes: string;
+};
+
 type PlatformInfo = {
   os: string;
   secret_store: string;
@@ -143,6 +149,7 @@ root.innerHTML = `
           <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><div><h2>Server connection</h2><p>Credentials are securely stored in <span id="secretStoreHint">this computer's credential store</span>.</p></div></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS is required except for localhost development servers.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to use the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
           <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
           <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise the server is checked at this interval while resumed; local edits sync as soon as they settle.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
+          <section class="panel settings-card release-card"><div class="section-title"><span>${icon("info")}</span><div><h2>Release notes</h2><p>What changed in each version.</p></div></div><div id="releaseList" class="release-list"><p class="field-help">Loading release notes…</p></div><p class="field-help">Notes come from the release feed, so they need a working connection to git.miraya.my.id.</p></section>
           <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><div><h2>Reset client data</h2><p>Return this app to its factory state.</p></div></div><p class="field-help">Removes the saved server, password, sync baselines, and logs from this computer, and turns off <span id="autostartResetHint">start at login</span>. Files already synchronized are <strong>not</strong> deleted: they stay on this PC and on the server. After a reset you link a new empty folder.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
           <div class="save-bar" id="saveBar" data-dirty="false"><div><strong id="saveTitle">Unsaved changes</strong><span id="saveHint">Save to restart sync with the new configuration.</span></div><button id="saveButton" type="submit" class="button primary">Save settings</button></div>
         </form>
@@ -370,6 +377,25 @@ function navigate(next: Page) {
   page = next;
   document.querySelectorAll<HTMLElement>("[data-view]").forEach((view) => view.classList.toggle("active", view.dataset.view === page));
   document.querySelectorAll<HTMLButtonElement>("[data-page]").forEach((button) => button.classList.toggle("active", button.dataset.page === page));
+  if (page === "settings") void loadReleaseNotes();
+}
+
+// Release notes are fetched the first time the page is opened, and once more after a failure: an
+// offline machine shows the reason instead of an empty card, and never blocks the rest of settings.
+let releaseNotesLoaded = false;
+
+async function loadReleaseNotes() {
+  if (releaseNotesLoaded) return;
+  const list = element("releaseList");
+  try {
+    const notes = await invoke<ReleaseNote[]>("release_history");
+    releaseNotesLoaded = true;
+    list.innerHTML = notes.length
+      ? notes.map((note) => `<article class="release-item"><div class="release-head"><strong>v${escapeHtml(note.version)}</strong><span>${escapeHtml(note.date)}</span></div><p>${escapeHtml(note.notes).replace(/\n/g, "<br>")}</p></article>`).join("")
+      : `<p class="field-help">No release notes are published yet.</p>`;
+  } catch (error) {
+    list.innerHTML = `<p class="field-help">Release notes are unavailable right now. ${escapeHtml(String(error).replace(/^Error:\s*/, ""))}</p>`;
+  }
 }
 
 function setDirty(dirty: boolean) {

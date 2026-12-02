@@ -202,6 +202,13 @@ h2 { margin-bottom: 3px; font-size: 14px; }
 .section-title > span { display: grid; place-items: center; flex: 0 0 34px; height: 34px; border-radius: 8px; background: color-mix(in srgb, var(--blue) 9%, transparent); color: var(--blue); }
 .section-title h2 { font-size: 14px; }
 .danger-card .section-title > span { background: color-mix(in srgb, var(--danger) 9%, transparent); color: var(--danger); }
+.release-card { grid-column: 1 / -1; }
+.release-list { display: grid; gap: 10px; max-height: 320px; overflow-y: auto; }
+.release-item { padding: 11px 13px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
+.release-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.release-head strong { color: var(--text-strong); font-size: 11px; font-weight: 700; }
+.release-head span { color: var(--muted); font-size: 9.5px; }
+.release-item p { margin: 6px 0 0; color: var(--text); font-size: 10px; line-height: 1.55; }
 .settings-card label:not(.switch-row), .setup-card label:not(.switch-row) { display: block; margin: 14px 0 5px; color: var(--text-strong); font-size: 10px; font-weight: 700; }
 .settings-card input[type="url"], .settings-card input[type="text"], .settings-card input[type="password"], .settings-card input[type="number"], .settings-card textarea, .setup-card input[type="url"], .setup-card input[type="text"], .setup-card input[type="password"] { width: 100%; min-height: 40px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-input); color: var(--text); font-size: 11px; transition: border-color .15s var(--ease), background-color .15s var(--ease); }
 .settings-card textarea { padding-block: 9px; resize: vertical; line-height: 1.45; }
