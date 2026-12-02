@@ -1536,6 +1536,16 @@ pub fn reconcile(shared: &Shared, app: &AppHandle) -> Result<(), String> {
             Err(e) => Err(e),
         }
     };
+    // Parts and backups are this app's own temporary names. Leaving one behind puts litter next to
+    // the user's real files, so a cycle that finishes cleanly removes the ones it abandoned; a
+    // failed cycle keeps its partial downloads so the next attempt resumes instead of restarting.
+    if outcome.is_ok() {
+        // The cycle saved its own baseline, so read it back to know which parts are finished.
+        let settled = load_state(&settings).unwrap_or_default();
+        for (path, message) in sweep_temps(&root, &settled) {
+            log_line("Info", "Sync", &path, message);
+        }
+    }
     match &outcome {
         Ok(()) => log_line("Info", "Sync", "", "Cycle finished"),
         Err(e) => log_line("Error", "Sync", "", format!("Cycle failed: {e}")),
@@ -2550,6 +2560,112 @@ fn upload_resumable(
 fn part_path(target: &Path) -> PathBuf {
     let name = target.file_name().unwrap_or_default().to_string_lossy();
     target.with_file_name(format!("{name}.nodrive-part"))
+}
+
+// A part is held only while it is still the copy that belongs in place: the download finished but
+// an editor had the file open, so the swap waits for a later cycle. Every other part is litter, and
+// a pending one that has waited this long is litter too: the file it belongs to is gone or has been
+// superseded, so it is dropped and fetched again rather than left on disk indefinitely.
+const PENDING_PART_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+fn same_bytes(a: &Path, b: &Path) -> bool {
+    match (hash(a), hash(b)) {
+        (Ok(a), Ok(b)) => a.eq_ignore_ascii_case(&b),
+        _ => false,
+    }
+}
+
+// Parts and backups are this app's own names, so none may stay next to the user's files: a failed
+// swap or a crash used to leave one visible forever. A backup whose target vanished is the only
+// copy of those bytes, so it is restored instead of deleted.
+fn sweep_temps(root: &Path, state: &SyncState) -> Vec<(String, String)> {
+    let now = SystemTime::now();
+    let mut done = Vec::new();
+    for entry in WalkDir::new(root).follow_links(false).into_iter().skip(1) {
+        let entry = match entry {
+            Ok(e) if e.file_type().is_file() => e,
+            _ => continue,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_lowercase();
+        let (target_name, is_part) = if lower.ends_with(".nodrive-part") {
+            (name[..name.len() - ".nodrive-part".len()].to_string(), true)
+        } else if lower.starts_with(".nodrive-old-") {
+            (name[".nodrive-old-".len()..].to_string(), false)
+        } else {
+            continue;
+        };
+        if target_name.is_empty() {
+            continue;
+        }
+        let path = entry.path().to_path_buf();
+        let target = path.with_file_name(&target_name);
+        let rel = path
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default();
+        let message = if is_part {
+            let expired = modified(&path)
+                .map(|t| now.duration_since(t).unwrap_or_default() > PENDING_PART_TIMEOUT)
+                .unwrap_or(true);
+            // The part is newer than the file it belongs to, so its bytes are still waiting to be
+            // swapped in. A file written after the download replaced the part's bytes.
+            let pending = modified(&target)
+                .map(|t| modified(&path).map(|p| p >= t).unwrap_or(false))
+                .unwrap_or(false);
+            if !target.is_file() {
+                let key = target
+                    .strip_prefix(root)
+                    .map(|p| p.to_string_lossy().replace('\\', "/").to_lowercase())
+                    .unwrap_or_default();
+                // Only bytes the server is known to hold for this path may be put in place; a part
+                // that matches nothing is an abandoned transfer.
+                let recorded = hash(&path)
+                    .ok()
+                    .map(|part| {
+                        state
+                            .baseline
+                            .get(&key)
+                            .map(|b| b.hash.eq_ignore_ascii_case(&part))
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if recorded && install_file(&path, &target).is_ok() {
+                    "Installed a finished download"
+                } else {
+                    match fs::remove_file(&path) {
+                        Ok(()) => "Removed leftover temporary file",
+                        Err(_) => continue,
+                    }
+                }
+            } else if pending && !expired && !same_bytes(&path, &target) {
+                // Newer bytes that are not yet in place: the swap waits for the editor to close.
+                // Identical bytes mean the swap already happened and the part is the duplicate.
+                continue;
+            } else {
+                match fs::remove_file(&path) {
+                    Ok(()) => "Removed leftover temporary file",
+                    Err(_) => continue,
+                }
+            }
+        } else if target.exists() {
+            match fs::remove_file(&path) {
+                Ok(()) => "Removed leftover temporary file",
+                Err(_) => continue,
+            }
+        } else {
+            match fs::rename(&path, &target) {
+                Ok(()) => "Restored the interrupted replace",
+                Err(_) => continue,
+            }
+        };
+        done.push((rel, message.to_string()));
+    }
+    done
 }
 
 // Swaps a finished download into place. Windows refuses to replace a file another program holds
@@ -3657,6 +3773,62 @@ mod tests {
         fs::write(folder.join("real.txt"), b"x").unwrap();
         assert!(ensure_empty_folder(folder.to_str().unwrap()).is_err(), "populated folder rejected");
 
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn finish_clears_leftover_temporary_files() {
+        let root = temp_dir();
+        // The part already landed: the copy in place is the same bytes.
+        write(&root, "Documents/a.txt", b"new");
+        write(&root, "Documents/a.txt.nodrive-part", b"new");
+        // A finished download whose target never got written.
+        write(&root, "d.txt.nodrive-part", b"finished");
+        // A half-written transfer nobody recorded is litter too: the next download starts over.
+        write(&root, "e.txt.nodrive-part", b"half");
+        // An interrupted replace: the target is gone, so the backup is the only copy left.
+        write(&root, ".nodrive-old-b.txt", b"keep me");
+        write(&root, "c.txt", b"current");
+        write(&root, ".nodrive-old-c.txt", b"stale backup");
+        let mut state = SyncState::default();
+        let d = hash(&root.join("d.txt.nodrive-part")).unwrap();
+        state.baseline.insert("d.txt".into(), baseline(&d, "3", "d.txt"));
+        sweep_temps(&root, &state);
+        assert!(!root.join("Documents/a.txt.nodrive-part").exists(), "duplicate part removed");
+        assert_eq!(fs::read(root.join("Documents/a.txt")).unwrap(), b"new", "target untouched");
+        assert_eq!(fs::read(root.join("d.txt")).unwrap(), b"finished", "finished part installed");
+        assert!(!root.join("d.txt.nodrive-part").exists());
+        assert!(!root.join("e.txt.nodrive-part").exists(), "unrecorded part removed");
+        assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"keep me", "backup restored");
+        assert!(!root.join(".nodrive-old-b.txt").exists());
+        assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"current", "target kept");
+        assert!(!root.join(".nodrive-old-c.txt").exists(), "stale backup removed");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_waiting_part_expires_instead_of_lingering() {
+        let root = temp_dir();
+        write(&root, "f.txt", b"in place");
+        write(&root, "f.txt.nodrive-part", b"downloaded");
+        let part = root.join("f.txt.nodrive-part");
+        let age = |p: &Path, secs: u64| {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(secs))
+                .unwrap();
+        };
+        // Fresh bytes for a file a cycle has not swapped in yet wait instead of being thrown away.
+        sweep_temps(&root, &SyncState::default());
+        assert!(part.exists(), "recent part kept");
+        // Older than the timeout the swap never happens, so the part must not sit there forever.
+        age(&root.join("f.txt"), PENDING_PART_TIMEOUT.as_secs() + 120);
+        age(&part, PENDING_PART_TIMEOUT.as_secs() + 60);
+        sweep_temps(&root, &SyncState::default());
+        assert!(!part.exists(), "stale part removed");
+        assert_eq!(fs::read(root.join("f.txt")).unwrap(), b"in place", "target untouched");
         fs::remove_dir_all(root).unwrap();
     }
 
