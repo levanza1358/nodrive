@@ -2008,6 +2008,13 @@ func TestFolderRenamePublishesChildRows(t *testing.T) {
 			t.Fatalf("missing rename row %q from %q: %v", path, from, seen)
 		}
 	}
+	// The moved-from folder is not announced as a deletion: the children already moved, and a
+	// second device would see a folder delete and could empty the local folder it just moved into.
+	for _, c := range resp.Changes {
+		if c.Action == "delete" && (c.Path == "box" || strings.HasPrefix(c.Path, "box/")) {
+			t.Fatalf("a folder move must not publish a delete for %q", c.Path)
+		}
+	}
 	// The destination folder has exactly one mkdir row; a rename row onto itself would ask the
 	// client to move a source that no longer exists.
 	for _, c := range resp.Changes {
@@ -2277,5 +2284,26 @@ func TestReconcileDropsFileWithNoContentAnywhere(t *testing.T) {
 	}
 	if st := s.meta.Files["gone.txt"]; !st.Deleted {
 		t.Fatalf("file with no bytes anywhere is still listed as live: %#v", st)
+	}
+}
+
+func TestMovingIntoAPreviouslyDeletedFolderIsAllowed(t *testing.T) {
+	s, data, _ := testServer(t)
+	// A deleted folder the client still lists as a destination: its name is free again.
+	if err := os.MkdirAll(filepath.Join(data, "old"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.meta.Directories["old"] = directoryState{Version: "900", Deleted: true}
+	request(s, "PUT", "/api/v1/files/new/b.txt", strings.NewReader("two"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Directories["new"].Version
+	w := call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"new","to":"old","version":"`+version+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("move into a deleted folder was refused: %d %s", w.Code, w.Body.String())
+	}
+	s.mu.Lock()
+	dir := s.meta.Directories["old"]
+	s.mu.Unlock()
+	if dir.Deleted {
+		t.Fatalf("destination folder left deleted: %#v", dir)
 	}
 }

@@ -1814,13 +1814,23 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": id, "version": id, "hash": old.Hash})
 		return
 	}
-	if _, exists := s.meta.Directories[to]; exists {
+	// Only a live folder is a collision. A tombstone at the destination meant the folder is back:
+	// refusing here made every move into a previously deleted folder fail with a 412.
+	if dest, exists := s.meta.Directories[to]; exists && !dest.Deleted {
 		preconditionErrorJSON(w, "destination already exists", nil)
 		return
 	}
 	if e := os.MkdirAll(filepath.Dir(toPhysical), 0700); e != nil {
 		errorJSON(w, 500, "storage_error", "cannot create destination directory")
 		return
+	}
+	// A deleted folder can still be on disk. The tombstone says the name is free, so the leftover
+	// is removed first; otherwise the move into that name fails every time.
+	if prior, exists := s.meta.Directories[to]; exists && prior.Deleted {
+		if e := os.RemoveAll(toPhysical); e != nil {
+			errorJSON(w, 500, "rename_failed", "cannot clear the deleted destination")
+			return
+		}
 	}
 	if e := os.Rename(fromPhysical, toPhysical); e != nil {
 		errorJSON(w, 500, "rename_failed", "cannot rename folder")
@@ -1848,12 +1858,11 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 	// The version history moves with the bytes, or every archived blob strands under a path that
 	// no longer exists.
 	rekey(s.meta.Versions, from, to)
-	// Mark old directory as deleted, create new one
-	s.meta.NextID++
-	delVer := strconv.FormatInt(s.meta.NextID, 10)
+	// The source keeps no deletion row: every child already arrives as a rename, and an extra
+	// folder delete would let a second device empty or remove a local folder that the move had
+	// already carried to the destination. Only the destination is announced, as one move.
 	now := time.Now().UTC()
-	s.meta.Directories[from] = directoryState{Version: delVer, Deleted: true, ModifiedAt: now}
-	s.meta.Changes = append(s.meta.Changes, change{ID: delVer, Path: from, Action: "delete", Version: delVer, IsDirectory: true, Timestamp: now})
+	s.meta.Directories[from] = directoryState{Version: strconv.FormatInt(s.meta.NextID, 10), Deleted: true, ModifiedAt: now}
 
 	s.meta.NextID++
 	createVer := strconv.FormatInt(s.meta.NextID, 10)
@@ -1903,7 +1912,9 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 500, "storage_error", "cannot persist rename")
 		return
 	}
-	writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": delVer, "version": createVer})
+		// from_version is the destination's version, exactly like the file move above: the client
+	// records its new folder entry from the same value it would use for a follow-up delete.
+	writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": createVer, "version": createVer})
 	return
 }
 

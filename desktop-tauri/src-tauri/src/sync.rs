@@ -1742,6 +1742,9 @@ fn full_reconcile(
         .map(|x| (x.clone(), ()))
         .collect();
     let mut deletes = deletes_for(&scan, shared, app);
+    // A cycle that downloaded from the server is still converging; a deletion planned in the same
+    // pass can act on a listing that arrived mid-transfer.
+    let mut downloads = 0usize;
     // Local renames go to the server as one move. Doing this before the per-path loop keeps a
     // single user action from being reported as an upload plus a deletion.
     let mut renames = planned_renames(settings, root, &state, local);
@@ -1836,9 +1839,12 @@ fn full_reconcile(
                 )?;
                 uploads += 1;
             }
-            (None, None, Some((p, r)), _, _) if !r.deleted => download(
-                client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
-            )?,
+            (None, None, Some((p, r)), _, _) if !r.deleted => {
+                download(
+                    client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
+                )?;
+                downloads += 1;
+            }
             (None, Some((_p, h)), Some((rp, r)), _, _)
                 if !r.deleted && h.eq_ignore_ascii_case(&r.hash) =>
             {
@@ -1878,7 +1884,7 @@ fn full_reconcile(
             (Some(_), None, Some((p, r)), true, false) if !r.deleted => {
                 // The moved-to path may arrive after the old one, so a deletion waits until nothing
                 // uploads this cycle; otherwise it would undo the move it belongs to.
-                if uploads > 0 {
+                if uploads > 0 || downloads > 0 {
                     continue;
                 }
                 if take_deletion(&mut deletes, &scan, key, shared, app, &p) {
@@ -2086,6 +2092,30 @@ fn incremental_reconcile(
             "delete" => {
                 if ch.is_directory {
                     let local_path = safe(root, &ch.path)?;
+                    // A folder delete is a request to empty the folder too. Anything the user put
+                    // there and has not uploaded yet would vanish with the folder, so an unsynced
+                    // child stops the delete; the server's own copy goes on the next cycle.
+                    if let Some(held) = holds_unsynced(root, &ch.path, &state)? {
+                        log_line(
+                            "Warning",
+                            "Delete",
+                            &held,
+                            format!("Folder delete of {} held back: this file is not on the server yet", ch.path),
+                        );
+                        push(
+                            shared,
+                            app,
+                            "Warning",
+                            "Delete",
+                            &held,
+                            "Folder delete held back: this file is not on the server yet",
+                        );
+                        if !ch.change_id.is_empty() {
+                            state.cursor = ch.change_id.clone();
+                            save_state(settings, &state)?;
+                        }
+                        continue;
+                    }
                     if remove_dir_if_empty(&local_path) {
                         push(shared, app, "Info", "Delete", &ch.path, "Deleted");
                     }
@@ -2481,6 +2511,45 @@ fn sync_directories(
 fn remove_dir_if_empty(path: &Path) -> bool {
     path.is_dir() && fs::remove_dir(path).is_ok()
 }
+
+// holds_unsynced reports whether the local folder still holds a file the server does not have
+// bytes for. Removing the folder then would destroy content that was never uploaded, which is
+// exactly what a folder delete must not do.
+fn holds_unsynced(root: &Path, folder: &str, state: &SyncState) -> Result<Option<String>, String> {
+    let path = safe(root, folder)?;
+    if !path.is_dir() {
+        return Ok(None);
+    }
+    let mut pending = Vec::new();
+    for entry in fs::read_dir(&path).map_err(|e| e.to_string())?.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        let rel = format!("{folder}/{name}");
+        if name == ".nodrive" || is_office_lock(&rel) {
+            continue;
+        }
+        let Ok(file_type) = entry.file_type() else {
+            pending.push(rel);
+            continue;
+        };
+        if file_type.is_dir() {
+            pending.push(rel);
+            continue;
+        }
+        let key = rel.to_lowercase();
+        let tracked = state
+            .baseline
+            .get(&key)
+            .map(|b| has_remote_content(b))
+            .unwrap_or(false);
+        if !tracked {
+            pending.push(rel);
+        }
+    }
+    pending.sort();
+    Ok(pending.first().cloned())
+}
+
 
 fn delete_remote_folder(
     c: &Client,
@@ -4550,6 +4619,28 @@ mod tests {
         // The block list is per-process: a restart must forget it and try the pull again.
         let parsed: SyncState = serde_json::from_str(&text).unwrap();
         assert!(parsed.failed_downloads.is_empty());
+    }
+
+    // A folder delete whose local folder still holds a file the server never received must stop
+    // before anything is removed.
+    #[test]
+    fn a_folder_delete_is_held_back_by_an_unsynced_file() {
+        let root = temp_dir();
+        fs::create_dir_all(root.join("box/sub")).unwrap();
+        fs::write(root.join("box/synced.txt"), b"a").unwrap();
+        fs::write(root.join("box/sub/new.txt"), b"b").unwrap();
+        let mut state = SyncState::default();
+        state.baseline.insert(
+            "box/synced.txt".into(),
+            Baseline { hash: "h".into(), version: "1".into(), path: "box/synced.txt".into() },
+        );
+        let held = holds_unsynced(&root, "box", &state).unwrap();
+        assert!(held.as_deref().is_some_and(|rel| rel.starts_with("box/sub")));
+        // A folder whose files are all tracked must not stop a delete.
+        fs::remove_dir_all(root.join("box/sub")).unwrap();
+        fs::write(root.join("box/synced.txt"), b"a").unwrap();
+        assert_eq!(holds_unsynced(&root, "box", &state).unwrap(), None);
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
