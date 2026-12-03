@@ -27,6 +27,10 @@ type Snapshot = {
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) throw new Error("Summary root not found");
+// The popup mirrors state; a failed open is reported by the main window, not by a toast here.
+const quiet = async (action: () => Promise<unknown>) => {
+  try { await action(); } catch { /* nothing to show in a 344px panel */ }
+};
 
 const escapeHtml = (value: string) =>
   value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character);
@@ -73,7 +77,6 @@ function render(value: Snapshot) {
       <header class="summary-head">
         <span class="summary-brand">${icon("activity")}</span>
         <strong class="summary-name">NoDrive</strong>
-        <button id="openButton" class="text-button" type="button">Open</button>
       </header>
       <div class="summary-hero">
         <div class="summary-verdict"><span class="status-dot ${tone(value.status)}"></span><strong id="summaryStatus" aria-live="polite">${escapeHtml(label)}</strong></div>
@@ -91,8 +94,15 @@ function render(value: Snapshot) {
       <div class="summary-actions">
         <button id="toggleButton" class="button ${value.running ? "secondary" : "primary"}" type="button">${value.running ? "Pause sync" : "Resume sync"}</button>
       </div>
+      <nav class="summary-links" aria-label="Open in">
+        <button class="link-button" id="openClientButton" type="button">${icon("overview")}<span>Open NoDrive</span></button>
+        <button class="link-button" id="openFolderButton" type="button">${icon("folder")}<span>Open folder</span></button>
+        <button class="link-button" id="openWebButton" type="button">${icon("link")}<span>Open web</span></button>
+      </nav>
     </div>`;
-  root!.querySelector("#openButton")?.addEventListener("click", () => void invoke("open_main"));
+  root!.querySelector("#openClientButton")?.addEventListener("click", () => void invoke("open_main"));
+  root!.querySelector("#openFolderButton")?.addEventListener("click", () => void quiet(() => invoke("open_sync_folder")));
+  root!.querySelector("#openWebButton")?.addEventListener("click", () => void quiet(() => invoke("open_web")));
   root!.querySelector("#toggleButton")?.addEventListener("click", async () => {
     try {
       render(await invoke<Snapshot>("toggle_sync"));

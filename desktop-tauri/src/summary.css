@@ -45,5 +45,12 @@ body { min-width: 0; height: 100vh; overflow: hidden; background: var(--surface)
 .summary-list .empty-state > span { width: 30px; height: 30px; margin-bottom: 6px; }
 .summary-list .empty-state > span svg { width: 15px; height: 15px; }
 
-.summary-actions { padding: 12px 14px 14px; }
+.summary-actions { padding: 12px 14px 10px; }
 .summary-actions .button { width: 100%; }
+
+/* Three equal targets beat a single "Open": each one says where it goes. */
+.summary-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0 14px 14px; }
+.link-button { display: flex; align-items: center; justify-content: center; gap: 6px; min-height: 34px; padding: 0 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text-strong); font-size: 10.5px; font-weight: 650; white-space: nowrap; transition: border-color .16s var(--ease), background-color .16s var(--ease); }
+.link-button .ico { color: var(--blue); }
+.link-button:hover { border-color: color-mix(in srgb, var(--blue) 34%, var(--border)); background: var(--surface-soft); }
+.link-button span { overflow: hidden; text-overflow: ellipsis; }

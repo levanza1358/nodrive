@@ -286,6 +286,21 @@ fn open_log() -> Result<(), String> {
     open(&sync::log_path().display().to_string())
 }
 
+// open_web opens the server's web app in the default browser, using the server this device syncs to.
+#[tauri::command]
+fn open_web(state: State<'_, AppState>) -> Result<(), String> {
+    open(
+        state
+            .0
+            .lock()
+            .map_err(|e| e.to_string())?
+            .snapshot
+            .settings
+            .server_url
+            .trim_end_matches('/'),
+    )
+}
+
 // open_activity_path opens one activity row: the file with its default app, or the folder itself.
 // The path comes from the UI, so it goes through the same guard the sync engine uses.
 #[tauri::command]
@@ -769,6 +784,7 @@ pub fn run() {
             resolve_conflict,
             open_sync_folder,
             open_log,
+            open_web,
             open_activity_path
         ])
         .run(tauri::generate_context!())
