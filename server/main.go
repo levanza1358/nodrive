@@ -275,6 +275,9 @@ func newServerWithState(root, state string) (*server, error) {
 	s.purgeExpiredTrashUnlocked(time.Now())
 	s.pruneMetaUnlocked()
 	err = s.saveMetaUnlocked()
+	if err == nil {
+		err = s.reconcileDiskUnlocked()
+	}
 	s.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -2151,6 +2154,8 @@ func (s *server) commitV1Delete(path, destination, ifMatch string) (fileState, *
 	if current.Deleted {
 		return fileState{}, &current, os.ErrNotExist
 	}
+	// A failed archive leaves the row live on purpose: a retried delete would otherwise mark the
+	// file deleted with no content kept anywhere, and the file would quietly cease to exist.
 	if err := s.archiveUnlocked(path, destination, current); err != nil {
 		return fileState{}, nil, err
 	}
@@ -2203,6 +2208,19 @@ func conditional(r *http.Request, v string) bool {
 }
 
 // Legacy handlers retain their original shapes but now update the durable versioned state.
+// parentDir is the folder a path sits in, "" at the root.
+func parentDir(path string) string {
+	if i := strings.LastIndex(path, "/"); i >= 0 {
+		return path[:i]
+	}
+	return ""
+}
+
+// pathName is the last segment of a path.
+func pathName(path string) string {
+	return path[strings.LastIndex(path, "/")+1:]
+}
+
 func (s *server) list(w http.ResponseWriter, r *http.Request) {
 	if r.Method != "GET" {
 		errorJSON(w, 405, "method_not_allowed", "GET required")
@@ -2213,39 +2231,64 @@ func (s *server) list(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 404, "not_found", "directory not found")
 		return
 	}
-	es, e := os.ReadDir(p)
-	if e != nil {
-		errorJSON(w, 404, "not_found", "directory not found")
-		return
-	}
 	out := []map[string]any{}
-	for _, x := range es {
-		if strings.HasPrefix(strings.ToLower(x.Name()), ".nodrive") || strings.HasPrefix(x.Name(), ".upload-") {
+	// The listing is read from state, not the disk: a delete that could not finish still marks the
+	// entry deleted, and the folder on disk may simply not be there yet.
+	s.mu.Lock()
+	rootDir := p == s.root
+	for path, st := range s.meta.Files {
+		if st.Deleted || parentDir(path) != strings.Trim(r.URL.Query().Get("path"), "/") && !(rootDir && !strings.Contains(path, "/")) {
 			continue
 		}
-		rel, _ := filepath.Rel(s.root, filepath.Join(p, x.Name()))
-		path := filepath.ToSlash(rel)
-		s.mu.Lock()
-		st := s.meta.Files[path]
-		if x.IsDir() {
-			if dir, ok := s.meta.Directories[path]; ok {
-				st = fileState{Version: dir.Version, Deleted: dir.Deleted}
-			} else {
-				st = fileState{}
-			}
-		}
-		s.mu.Unlock()
-		if st.Deleted {
-			continue
-		}
-		i, _ := x.Info()
-		item := map[string]any{"name": x.Name(), "path": path, "is_directory": x.IsDir(), "version": st.Version, "etag": quote(st.Version), "hash": st.Hash}
-		if i != nil {
-			item["size"] = i.Size()
-			item["modified_at"] = i.ModTime()
-		}
-		out = append(out, item)
+		out = append(out, map[string]any{"name": pathName(path), "path": path, "is_directory": false, "version": st.Version, "etag": quote(st.Version), "hash": st.Hash, "size": st.Size, "modified_at": st.ModifiedAt})
 	}
+	for path, dir := range s.meta.Directories {
+		if dir.Deleted || parentDir(path) != strings.Trim(r.URL.Query().Get("path"), "/") && !(rootDir && !strings.Contains(path, "/")) {
+			continue
+		}
+		out = append(out, map[string]any{"name": pathName(path), "path": path, "is_directory": true, "version": dir.Version, "etag": quote(dir.Version), "size": int64(0), "modified_at": dir.ModifiedAt})
+	}
+	s.mu.Unlock()
+	if es, err := os.ReadDir(p); err == nil {
+		for _, x := range es {
+			if strings.HasPrefix(strings.ToLower(x.Name()), ".nodrive") || strings.HasPrefix(x.Name(), ".upload-") {
+				continue
+			}
+			rel, _ := filepath.Rel(s.root, filepath.Join(p, x.Name()))
+			path := filepath.ToSlash(rel)
+			s.mu.Lock()
+			st := s.meta.Files[path]
+			if x.IsDir() {
+				if dir, ok := s.meta.Directories[path]; ok {
+					st = fileState{Version: dir.Version, Deleted: dir.Deleted}
+				} else {
+					st = fileState{}
+				}
+			}
+			s.mu.Unlock()
+			if st.Deleted {
+				continue
+			}
+			i, _ := x.Info()
+			item := map[string]any{"name": x.Name(), "path": path, "is_directory": x.IsDir(), "version": st.Version, "etag": quote(st.Version), "hash": st.Hash}
+			if i != nil {
+				item["size"] = i.Size()
+				item["modified_at"] = i.ModTime()
+			}
+			out = append(out, item)
+		}
+	}
+	seen := map[string]bool{}
+	unique := out[:0]
+	for _, item := range out {
+		key := item["path"].(string)
+		if seen[strings.ToLower(key)] {
+			continue
+		}
+		seen[strings.ToLower(key)] = true
+		unique = append(unique, item)
+	}
+	out = unique
 	writeJSON(w, 200, map[string]any{"files": out})
 }
 func (s *server) upload(w http.ResponseWriter, r *http.Request) {
@@ -2509,9 +2552,23 @@ func (s *server) archiveUnlocked(path, source string, st fileState) error {
 	if st.Deleted {
 		return nil
 	}
+	_, missingErr := os.Stat(source)
 	blob := st.Version + "-" + st.Hash
 	destination := filepath.Join(s.stateDir, "versions", blob)
 	if _, err := os.Stat(destination); errors.Is(err, os.ErrNotExist) {
+		// The file may already be gone (a delete retried after a failed save). Its content still
+		// exists as another version blob, and it must be archived before the row becomes a
+		// tombstone: without that the only copy is dropped and the file can never be restored.
+		if errors.Is(missingErr, os.ErrNotExist) {
+			for i := len(s.meta.Versions[path]) - 1; i >= 0; i-- {
+				v := s.meta.Versions[path][i]
+				older := filepath.Join(s.stateDir, "versions", v.Blob)
+				if info, statErr := os.Stat(older); statErr == nil && info.Size() == st.Size {
+					source = older
+					break
+				}
+			}
+		}
 		in, err := os.Open(source)
 		if err != nil {
 			return err
@@ -2532,13 +2589,13 @@ func (s *server) archiveUnlocked(path, source string, st fileState) error {
 		}
 	}
 	s.meta.Versions[path] = append(s.meta.Versions[path], versionEntry{Version: st.Version, Hash: st.Hash, Size: st.Size, Blob: blob, CreatedAt: time.Now().UTC()})
-	s.pruneVersionsUnlocked(path)
+	s.pruneVersionsUnlocked(path, blob)
 	return nil
 }
 
 // pruneVersionsUnlocked drops the oldest retained versions beyond the configured cap, including
 // their blobs. A file with unlimited history would otherwise grow without bound.
-func (s *server) pruneVersionsUnlocked(path string) {
+func (s *server) pruneVersionsUnlocked(path, keep string) {
 	if s.maxVersions <= 0 {
 		return
 	}
@@ -2547,6 +2604,14 @@ func (s *server) pruneVersionsUnlocked(path string) {
 		return
 	}
 	drop := len(entries) - s.maxVersions
+	// The blob about to become the only copy of the live file is never dropped, even when the same
+	// content was already archived several times.
+	for i, entry := range entries[:drop] {
+		if entry.Blob == keep {
+			drop = i + 1
+			break
+		}
+	}
 	for _, entry := range entries[:drop] {
 		os.Remove(filepath.Join(s.stateDir, "versions", entry.Blob))
 	}
@@ -2814,6 +2879,94 @@ func (s *server) pruneMetaUnlocked() {
 	if len(s.meta.Changes) > maxChanges {
 		s.meta.Changes = append([]change(nil), s.meta.Changes[len(s.meta.Changes)-maxChanges:]...)
 	}
+}
+
+// reconcileDiskUnlocked repairs live metadata whose bytes are gone: a row that claims a file the
+// disk does not have would otherwise be served as a 404 forever, and the dashboard would count
+// storage that cannot be downloaded. Bytes the metadata never recorded are left alone so a full
+// data volume is not made worse; a save error is reported instead of silently ignored.
+func (s *server) reconcileDiskUnlocked() error {
+	versioned := func(hash string) bool {
+		if hash == "" {
+			return false
+		}
+		for _, entries := range s.meta.Versions {
+			for _, v := range entries {
+				if strings.EqualFold(v.Hash, hash) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for path, st := range s.meta.Files {
+		if st.Deleted {
+			continue
+		}
+		if dir, ok := s.meta.Directories[path]; ok && !dir.Deleted {
+			log.Printf("reconcile: %s is listed as both a file and a folder; dropping the folder row", path)
+			delete(s.meta.Directories, path)
+		}
+		physical, err := s.safePath(path, false)
+		if err == nil {
+			_, err = os.Stat(physical)
+		}
+		if err == nil || !errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		// The file is gone from disk but its content survives as a version blob: bring it back
+		// rather than telling every client the file vanished.
+		restored := false
+		for i := len(s.meta.Versions[path]) - 1; i >= 0; i-- {
+			v := s.meta.Versions[path][i]
+			source := filepath.Join(s.stateDir, "versions", v.Blob)
+			info, statErr := os.Stat(source)
+			if statErr != nil || info.Size() != st.Size {
+				continue
+			}
+			if e := os.MkdirAll(filepath.Dir(physical), 0700); e != nil {
+				log.Printf("reconcile: cannot recreate %s: %v", path, e)
+				break
+			}
+			if e := installCopy(source, physical); e != nil {
+				log.Printf("reconcile: cannot restore %s: %v", path, e)
+				break
+			}
+			log.Printf("reconcile: restored %s from version %s", path, v.Version)
+			restored = true
+			break
+		}
+		if restored {
+			continue
+		}
+		// Nothing left to restore. Keep a stale row only when its content is still in history, so a
+		// later upload can match it; otherwise the row is a tombstone that stops being counted.
+		if versioned(st.Hash) {
+			log.Printf("reconcile: %s is missing from disk and only in version history", path)
+			continue
+		}
+		s.meta.NextID++
+		version := strconv.FormatInt(s.meta.NextID, 10)
+		now := time.Now().UTC()
+		s.meta.Files[path] = fileState{Version: version, Deleted: true, ModifiedAt: now}
+		s.meta.Changes = append(s.meta.Changes, change{ID: version, Path: path, Action: "delete", Version: version, Timestamp: now})
+		log.Printf("reconcile: %s was missing from disk with no content anywhere; dropped", path)
+	}
+	return s.saveMetaUnlocked()
+}
+
+// installCopy writes source to destination through a temporary file, so a crash leaves either the
+// old file or the new one and never a half-written one.
+func installCopy(source, destination string) error {
+	temporary := destination + ".nodrive-restore"
+	if err := copyFile(source, temporary); err != nil {
+		return err
+	}
+	if err := os.Rename(temporary, destination); err != nil {
+		os.Remove(temporary)
+		return err
+	}
+	return nil
 }
 
 // restoreSubtreeUnlocked revives a recycled folder and everything below it.

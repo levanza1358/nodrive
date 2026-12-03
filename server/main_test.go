@@ -1317,6 +1317,23 @@ func TestLegacyFolderWithoutDirectoryEntryGetsVersion(t *testing.T) {
 	if !found {
 		t.Fatal("legacy folder missing from listing")
 	}
+	// A file that exists only in state must still be listed: deleting it from disk can fail after
+	// the tombstone is saved, and hiding it then would make the dashboard and Files disagree.
+	s.meta.Files["orphan.txt"] = fileState{Version: "900", Size: 12, ModifiedAt: time.Now().UTC()}
+	w = httptest.NewRecorder()
+	s.list(w, httptest.NewRequest("GET", "/api/files/list", nil))
+	if err := json.Unmarshal(w.Body.Bytes(), &listing); err != nil {
+		t.Fatal(err)
+	}
+	found = false
+	for _, f := range listing.Files {
+		if f.Path == "orphan.txt" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("file kept in state is missing from the listing")
+	}
 }
 
 func TestUploadRegistersParentDirectories(t *testing.T) {
@@ -1376,8 +1393,10 @@ func TestTrashMigrationMarksLegacyEntriesExplicit(t *testing.T) {
 	if st := s.meta.Files["loose.txt"]; !st.Explicit {
 		t.Fatalf("standalone recycled file must become explicit: %#v", st)
 	}
-	if st := s.meta.Files["live.txt"]; st.Explicit || st.Deleted {
-		t.Fatalf("live file touched: %#v", st)
+	// live.txt has no bytes on disk and none in history, so the metadata repair drops it; a row
+	// claiming a file nobody can download is the mismatch this test previously enshrined.
+	if st := s.meta.Files["live.txt"]; !st.Deleted || st.Explicit {
+		t.Fatalf("orphan file NOT tombstoned: %#v", st)
 	}
 	w := call(s.recycle, "GET", "/api/recycle", "")
 	var out struct {
@@ -2211,5 +2230,52 @@ func TestStaticAssetsAreRevalidated(t *testing.T) {
 	// upgrade and pair it with a freshly deployed index.html.
 	if got := w.Header().Get("Cache-Control"); got != "no-cache" {
 		t.Fatalf("Cache-Control = %q, want no-cache", got)
+	}
+}
+
+func TestReconcileRestoresFileFromVersionBlob(t *testing.T) {
+	s, data, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/report.txt", strings.NewReader("payload"), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatalf("upload status %d: %s", w.Code, w.Body.String())
+	}
+	s.mu.Lock()
+	s.archiveUnlocked("report.txt", filepath.Join(data, "report.txt"), s.meta.Files["report.txt"])
+	s.mu.Unlock()
+	if err := os.Remove(filepath.Join(data, "report.txt")); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	err := s.reconcileDiskUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s.meta.Files["report.txt"]; st.Deleted {
+		t.Fatalf("file with content in history was not restored: %#v", st)
+	}
+	body, err := os.ReadFile(filepath.Join(data, "report.txt"))
+	if err != nil || string(body) != "payload" {
+		t.Fatalf("restored bytes %q: %v", body, err)
+	}
+}
+
+func TestReconcileDropsFileWithNoContentAnywhere(t *testing.T) {
+	s, data, _ := testServer(t)
+	w := request(s, "PUT", "/api/v1/files/gone.txt", strings.NewReader("payload"), map[string]string{"If-None-Match": "*"})
+	if w.Code != 200 {
+		t.Fatalf("upload status %d: %s", w.Code, w.Body.String())
+	}
+	if err := os.Remove(filepath.Join(data, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	err := s.reconcileDiskUnlocked()
+	s.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := s.meta.Files["gone.txt"]; !st.Deleted {
+		t.Fatalf("file with no bytes anywhere is still listed as live: %#v", st)
 	}
 }
