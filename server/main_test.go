@@ -1658,8 +1658,15 @@ func TestFileMoveIsOneRenameChange(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("move failed: %d %s", w.Code, w.Body.String())
 	}
-	if st := s.meta.Files["Folder/a.txt"]; st.Version != version {
+	if st := s.meta.Files["Folder/a.txt"]; st.Version != s.meta.Files["a.txt"].Version {
 		t.Fatalf("the move rewrote the file version: %#v", st)
+	}
+	// Echoing the source version back would make the client store a stale version and every later
+	// delete would fail its precondition; the move must hand back its own id.
+	var moved map[string]any
+	json.Unmarshal(w.Body.Bytes(), &moved)
+	if moved["version"] == version {
+		t.Fatalf("response repeats the source version instead of a move id: %v", moved)
 	}
 	var sawRename bool
 	for _, c := range s.meta.Changes[before:] {

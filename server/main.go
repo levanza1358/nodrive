@@ -1795,7 +1795,9 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 		s.meta.NextID++
 		id := strconv.FormatInt(s.meta.NextID, 10)
 		s.meta.Changes = append(s.meta.Changes, change{ID: id, Path: to, From: from, Action: "rename", Version: old.Version, Hash: old.Hash, Timestamp: time.Now().UTC()})
-		if e != nil {
+		// The response version is the move id, not the file's own version: the client filters on
+		// `id > cursor`, and a delete right after the move is checked against what we hand back.
+		if e := s.saveMetaUnlocked(); e != nil {
 			errorJSON(w, 500, "storage_error", "cannot persist rename")
 			return
 		}
@@ -1806,7 +1808,7 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			delete(s.meta.Versions, from)
 			s.meta.Versions[to] = versions
 		}
-		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": old.Version, "version": old.Version, "hash": old.Hash})
+		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": id, "version": id, "hash": old.Hash})
 		return
 	}
 	if _, exists := s.meta.Directories[to]; exists {
