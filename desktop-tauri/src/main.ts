@@ -248,7 +248,7 @@ const categoryIcon = (category: string) => {
   if (/upload/i.test(category)) return icon("upload");
   if (/download/i.test(category)) return icon("download");
   if (/delete/i.test(category)) return icon("close");
-  if (/rename/i.test(category)) return icon("chevron");
+  if (/rename|move/i.test(category)) return icon("activity");
   if (/conflict/i.test(category)) return icon("conflicts");
   if (/sync/i.test(category)) return icon("activity");
   return icon("dot");

@@ -56,9 +56,17 @@ const stamp = (value: Snapshot) => {
   return `Last sync ${new Intl.DateTimeFormat("en-US", { dateStyle: "medium", timeStyle: "short" }).format(date)}`;
 };
 
+// A finished row states what happened in one word; the long explanation stays in the log.
+const verb = (item: Activity) => {
+  if (/move|rename/i.test(item.category)) return "Moved";
+  if (/delete/i.test(item.category)) return "Deleted";
+  if (/upload|download/i.test(item.category)) return "Edited";
+  return item.message;
+};
+
 const row = (item: Activity, failed: boolean) => {
   const glyph = failed ? icon("alert") : /upload/i.test(item.category) ? icon("upload") : /download/i.test(item.category) ? icon("download") : icon("activity");
-  const detail = item.active ? "Transferring" : item.path ? `${item.path} · ${item.time}` : item.message;
+  const detail = item.active ? "Transferring" : `${verb(item)} · ${item.time}`;
   return `<div class="summary-row${failed ? " error" : ""}"><span class="activity-icon">${glyph}</span><div class="summary-text"><strong>${escapeHtml(item.path || item.message)}</strong><span>${escapeHtml(detail)}</span></div></div>`;
 };
 

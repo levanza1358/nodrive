@@ -1824,7 +1824,7 @@ fn full_reconcile(
                     // An open document cannot be deleted on Windows. Keep the baseline entry so the
                     // next cycle retries, rather than aborting every other path in this one.
                     match fs::remove_file(safe(root, p)?) {
-                        Ok(()) => push(shared, app, "Info", "Delete", p, "Deleted locally"),
+                        Ok(()) => push(shared, app, "Info", "Delete", p, "Deleted"),
                         Err(e) => {
                             push(
                                 shared,
@@ -1973,7 +1973,7 @@ fn incremental_reconcile(
                 if ch.is_directory {
                     let local_path = safe(root, &ch.path)?;
                     if remove_dir_if_empty(&local_path) {
-                        push(shared, app, "Info", "Delete", &ch.path, "Deleted locally");
+                        push(shared, app, "Info", "Delete", &ch.path, "Deleted");
                     }
                     state.directories.remove(&ch.path.to_lowercase());
                 } else {
@@ -1992,7 +1992,7 @@ fn incremental_reconcile(
                     } else if local_path.exists() {
                         match fs::remove_file(&local_path) {
                             Ok(()) => {
-                                push(shared, app, "Info", "Delete", &ch.path, "Deleted locally");
+                                push(shared, app, "Info", "Delete", &ch.path, "Deleted");
                                 false
                             }
                             // An open document stays; keep the baseline entry so the next cycle
@@ -2036,9 +2036,9 @@ fn incremental_reconcile(
                                 shared,
                                 app,
                                 "Info",
-                                "Rename",
+                                "Moved",
                                 &ch.path,
-                                "Renamed locally",
+                                "Moved",
                             ),
                             // The old name was already gone (the watcher caught a local rename
                             // first, or a parent folder row already carried these children over).
@@ -2049,7 +2049,7 @@ fn incremental_reconcile(
                                         shared,
                                         app,
                                         "Warning",
-                                        "Rename",
+                                        "Moved",
                                         &ch.path,
                                         format!("Skipped stale rename: {e}"),
                                     );
@@ -2315,7 +2315,7 @@ fn sync_directories(
                 match rename_remote(c, auth, settings, remote_path, local_path, version)? {
                     Some(renamed) => {
                         state.directories.insert(key.clone(), renamed.version);
-                        push(shared, app, "Info", "Rename", local_path, "Folder renamed remotely");
+                        push(shared, app, "Info", "Moved", local_path, "Moved");
                     }
                     None => {
                         let source = safe(root, local_path)?;
@@ -2324,7 +2324,7 @@ fn sync_directories(
                             fs::rename(&source, &target).map_err(|e| e.to_string())?;
                         }
                         state.directories.insert(key.clone(), version.clone());
-                        push(shared, app, "Info", "Rename", remote_path, "Adopted server spelling");
+                        log_line("Info", "Moved", remote_path, "Adopted server spelling");
                     }
                 }
             }
@@ -2974,7 +2974,7 @@ fn recase_remote(
             path: path.clone(),
         },
     );
-    push(shared, app, "Info", "Rename", &path, "Renamed remotely");
+    push(shared, app, "Info", "Moved", &path, "Moved");
     Ok(())
 }
 
@@ -3005,7 +3005,7 @@ fn adopt_server_spelling(
             path: remote_path.into(),
         },
     );
-    push(shared, app, "Info", "Rename", remote_path, "Adopted server spelling");
+    log_line("Info", "Moved", remote_path, "Adopted server spelling");
     Ok(())
 }
 
@@ -3119,7 +3119,7 @@ fn finish_local_rename(
             path: server_path(&renamed.to, p),
         },
     );
-    push(shared, app, "Info", "Rename", p, "Renamed remotely");
+    push(shared, app, "Info", "Moved", p, "Moved");
     Ok(true)
 }
 
