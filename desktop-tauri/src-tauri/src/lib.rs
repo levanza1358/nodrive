@@ -118,6 +118,48 @@ fn save_settings(
     Ok(snapshot)
 }
 
+// sign_in is the whole first-run experience: one password. The server is the one this build was
+// made for and the folder is the app's own default, so nothing else has to be chosen, and after
+// the first login the window is never needed again.
+#[tauri::command]
+fn sign_in(app: AppHandle, state: State<'_, AppState>, password: String) -> Result<Snapshot, String> {
+    let password = password.trim().to_string();
+    if password.is_empty() {
+        return Err("Enter the server password".into());
+    }
+    let settings = sync::defaults();
+    sync::validate(&settings)?;
+    let first_bind = sync::is_new_binding(&settings);
+    if first_bind {
+        sync::prepare_folder(&settings.sync_folder)?;
+    }
+    sync::test_url(&settings.server_url, &password)?;
+    sync::save_settings(&settings, &password)?;
+    set_autostart(true)?;
+    if first_bind {
+        pin_to_quick_access(&app, &state, &settings.sync_folder);
+    }
+    let folder = settings.sync_folder.clone();
+    let mut rt = state.0.lock().map_err(|e| e.to_string())?;
+    rt.snapshot.settings = settings;
+    rt.snapshot.needs_setup = false;
+    rt.snapshot.delete_blocked.clear();
+    rt.password = password;
+    rt.snapshot.running = true;
+    rt.snapshot.status = "Syncing".into();
+    rt.generation += 1;
+    sync::refresh_history(&mut rt.snapshot);
+    let snapshot = rt.snapshot.clone();
+    let _ = app.emit("state-changed", snapshot.clone());
+    drop(rt);
+    // Open the folder once so the user sees where the files are, then the window hides itself.
+    let _ = open(&folder);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    Ok(snapshot)
+}
+
 #[tauri::command]
 fn test_connection(server_url: String, password: Option<String>, state: State<'_, AppState>) -> Result<(), String> {
     let password = password.filter(|p| !p.is_empty()).map(Ok).unwrap_or_else(|| {
@@ -729,10 +771,19 @@ pub fn run() {
                     hide_summary(&handle);
                 }
             });
-            if std::env::args().any(|x| x == "--hidden") {
+            // The window is created hidden so a login that is already saved never flashes it. It
+            // is shown only when this machine still has to sign in; everything else lives in the
+            // Explorer folder and the tray.
+            let signed_in = shared
+                .lock()
+                .map(|rt| !rt.snapshot.needs_setup && !rt.password.is_empty())
+                .unwrap_or(false);
+            if std::env::args().any(|x| x == "--hidden") || signed_in {
                 if let Some(w) = app.get_webview_window("main") {
                     let _ = w.hide();
                 }
+            } else {
+                show(app.handle());
             }
             worker(app.handle().clone(), shared.clone());
             watch::start(shared.clone());
@@ -747,6 +798,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
+            sign_in,
             save_settings,
             test_connection,
             toggle_sync,

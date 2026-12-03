@@ -1,6 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { open } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 import logo from "./assets/logo.png";
 import { icon } from "./assets/icons";
@@ -159,19 +158,13 @@ root.innerHTML = `
   <section id="setupScreen" class="setup-screen hidden" aria-labelledby="setupTitle">
     <form id="setupForm" class="panel setup-card" novalidate>
       <div class="brand"><img class="brand-mark" src="${logo}" alt="" width="34" height="34"><strong>NoDrive</strong></div>
-      <h1 id="setupTitle">Connect this computer</h1>
-      <p class="subtitle">Point NoDrive at your server, then choose the folder it mirrors.</p>
-      <label for="setupServerUrl">Server URL</label>
-      <input id="setupServerUrl" name="setupServerUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required autocomplete="url">
-      <p class="field-help">HTTPS is required except for localhost development servers.</p>
+      <h1 id="setupTitle">Sign in</h1>
+      <p class="subtitle">Enter your server password once. Your files appear in the NoDrive folder in Explorer.</p>
       <label for="setupPassword">Password</label>
       <div class="password-field"><input id="setupPassword" name="setupPassword" type="password" autocomplete="current-password" required><button id="setupShowPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div>
-      <p class="field-help">Stored in <span id="setupSecretStore">this computer's credential store</span>.</p>
-      <label for="setupFolder">Sync folder</label>
-      <div class="setup-folder-row"><input id="setupFolder" name="setupFolder" type="text" spellcheck="false" required><button id="setupBrowse" class="button secondary" type="button">Browse</button></div>
-      <p class="field-help">Must be empty the first time it is linked. Files in it are mirrored to the server.</p>
+      <p class="field-help">Stored in <span id="setupSecretStore">this computer's credential store</span>. This window will not open again.</p>
       <div id="setupError" class="setup-error hidden" role="alert"></div>
-      <div class="form-actions"><button id="setupSubmit" class="button primary" type="submit">Start syncing</button><span id="setupResult" class="test-result" aria-live="polite"></span></div>
+      <div class="form-actions"><button id="setupSubmit" class="button primary" type="submit">Sign in</button><span id="setupResult" class="test-result" aria-live="polite"></span></div>
     </form>
   </section>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
@@ -511,37 +504,18 @@ function setupError(message: string) {
   box.classList.toggle("hidden", !message);
 }
 
-async function browseFolder() {
-  try {
-    const picked = await open({ directory: true, multiple: false, title: "Choose the NoDrive folder" });
-    if (typeof picked === "string") element<HTMLInputElement>("setupFolder").value = picked;
-  } catch (error) {
-    setupError(String(error).replace(/^Error:\s*/, ""));
-  }
-}
-
 async function submitSetup(event: SubmitEvent) {
   event.preventDefault();
   const form = event.currentTarget as HTMLFormElement;
   if (!form.reportValidity()) return;
   const button = element<HTMLButtonElement>("setupSubmit");
   button.disabled = true;
-  element("setupResult").textContent = "Connecting…";
+  element("setupResult").textContent = "Signing in…";
   setupError("");
   try {
-    const value = await invoke<Snapshot>("save_settings", {
-      serverUrl: element<HTMLInputElement>("setupServerUrl").value.trim(),
-      syncFolder: element<HTMLInputElement>("setupFolder").value.trim(),
-      password: element<HTMLInputElement>("setupPassword").value,
-      startWithWindows: true,
-      includeRoots: [],
-      excludePatterns: [],
-      bandwidthLimitKib: 0,
-      scheduleIntervalMinutes: 0,
-    });
+    const value = await invoke<Snapshot>("sign_in", { password: element<HTMLInputElement>("setupPassword").value });
     render(value);
-    void refreshStamp(value.settings.server_url);
-    toast("Connected. Files are syncing now.");
+    toast("Signed in. Files are syncing in the NoDrive folder.");
   } catch (error) {
     const text = String(error).replace(/^Error:\s*/, "").trim();
     setupError(text);
@@ -605,7 +579,6 @@ document.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((button) =
 
 element("syncButton").addEventListener("click", toggleSync);
 element("setupForm").addEventListener("submit", submitSetup);
-element("setupBrowse").addEventListener("click", () => void browseFolder());
 element("setupShowPassword").addEventListener("click", () => {
   const input = element<HTMLInputElement>("setupPassword");
   input.type = input.type === "password" ? "text" : "password";
@@ -680,8 +653,6 @@ async function initialize() {
     element("autostartResetHint").textContent = info.autostart.toLowerCase();
     element<HTMLInputElement>("syncFolder").placeholder = syncFolderPlaceholder();
     element("setupSecretStore").textContent = info.secret_store;
-    element<HTMLInputElement>("setupFolder").value = info.suggested_folder;
-    element<HTMLInputElement>("setupServerUrl").placeholder = "https://drive.example.com";
   } catch {
     platform.os = "";
   }

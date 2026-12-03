@@ -305,8 +305,10 @@ pub struct Runtime {
 
 pub type Shared = Arc<Mutex<Runtime>>;
 
+// The client is installed to talk to one server, so the user only signs in: no address to type,
+// no folder to pick, the same way a workspace app works after its first login.
 fn default_server() -> String {
-    "http://localhost:1325".into()
+    "https://nodrive.miraya.my.id".into()
 }
 fn default_folder() -> String {
     dirs::home_dir()
@@ -367,6 +369,16 @@ pub fn is_new_binding(settings: &Settings) -> bool {
 
 // ensure_empty_folder rejects a first bind onto a populated folder. A missing folder is fine
 // because it is created on the first cycle. Partial-download leftovers are ignored.
+// prepare_folder is ensure_empty_folder for the folder the app owns: it creates the default folder
+// on first use, and only refuses when the user has put unrelated files in it already. Those are
+// never deleted or overwritten, they simply mean the folder is not free to mirror into.
+pub fn prepare_folder(folder: &str) -> Result<(), String> {
+    if let Err(e) = fs::create_dir_all(folder) {
+        return Err(format!("Cannot create {folder}: {e}"));
+    }
+    ensure_empty_folder(folder)
+}
+
 pub fn ensure_empty_folder(folder: &str) -> Result<(), String> {
     let entries = match fs::read_dir(folder) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -4276,7 +4288,7 @@ mod tests {
     }
 
     #[test]
-    fn defaults_pass_validation_except_for_the_local_url() {
+    fn defaults_pass_validation() {
         let d = defaults();
         assert!(!d.sync_folder.is_empty());
         assert!(d.include_roots.is_empty());
