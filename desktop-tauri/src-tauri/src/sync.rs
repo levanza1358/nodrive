@@ -1650,7 +1650,29 @@ fn full_reconcile(
         state.confirmed_empty = false;
     }
     let mut deletes = deletes_for(&scan, tracked_count(settings, &state), confirmed_empty, shared, app);
+    // Local renames go to the server as one move. Doing this before the per-path loop keeps a
+    // single user action from being reported as an upload plus a deletion.
+    let renames = planned_renames(settings, root, &state, local);
+    let mut settled: HashMap<String, ()> = HashMap::new();
+    for (key, (old_key, _)) in &renames {
+        let Some((p, h)) = local.get(key) else { continue };
+        // A remote entry under the new name means this is not a plain rename any more; the ordinary
+        // arms below reconcile the two sides.
+        if !remote.get(key).map(|(_, r)| r.deleted).unwrap_or(true) {
+            continue;
+        }
+        if finish_local_rename(
+            client, auth, settings, &renames, &mut state, key, p, h, shared, app,
+        )? {
+            save_state(settings, &state)?;
+            settled.insert(key.clone(), ());
+            settled.insert(old_key.clone(), ());
+        }
+    }
     for key in keys.keys() {
+        if settled.contains_key(key) {
+            continue;
+        }
         let l = local.get(key).cloned();
         let r = remote.get(key).cloned();
         let b = state.baseline.get(key).cloned();
@@ -2069,7 +2091,18 @@ fn incremental_reconcile(
     // Upload side: scan local files that differ from baseline
     let scan = scan_local(settings, root, shared, app);
     let local = &scan.files;
+    let renames = planned_renames(settings, root, &state, local);
     for (key, (p, h)) in local {
+        if renames.contains_key(key)
+            && finish_local_rename(
+                client, auth, settings, &renames, &mut state, key, p, h, shared, app,
+            )?
+        {
+            // finish_local_rename moved the baseline entry, so the old key is no longer there and
+            // the deletion pass below has nothing left to report.
+            save_state(settings, &state)?;
+            continue;
+        }
         let b = state.baseline.get(key);
         let r_opt = changes_resp.changes.iter().find(|c| c.path.to_lowercase() == *key);
         let r_deleted = r_opt.map(|c| c.action == "delete").unwrap_or(false);
@@ -2968,6 +3001,81 @@ fn adopt_server_spelling(
     Ok(())
 }
 
+// planned_renames pairs a local rename with the baseline entry it took over. A rename reaches the
+// scan as two independent facts — an untracked file under the new name and a tracked file that
+// disappeared — so without this the cycle reports an upload plus a remote delete for what the user
+// did in one step. Matching by content, with the old path gone from disk, is what connects them.
+fn planned_renames(
+    settings: &Settings,
+    root: &Path,
+    st: &SyncState,
+    local: &BTreeMap<String, (String, String)>,
+) -> HashMap<String, (String, Baseline)> {
+    // Index the tracked-but-vanished files by content, so a scan of many files stays linear instead
+    // of comparing every new path against the whole baseline.
+    let mut by_hash: HashMap<String, Vec<(&String, &Baseline)>> = HashMap::new();
+    for (old_key, b) in &st.baseline {
+        if local.contains_key(old_key) || !has_remote_content(b) || !is_included(settings, old_key) {
+            continue;
+        }
+        by_hash.entry(b.hash.to_lowercase()).or_default().push((old_key, b));
+    }
+    let mut plan: HashMap<String, (String, Baseline)> = HashMap::new();
+    for (key, (_, hash)) in local {
+        if st.baseline.contains_key(key) {
+            continue;
+        }
+        let Some(candidates) = by_hash.get(&hash.to_lowercase()) else {
+            continue;
+        };
+        let orphan = candidates.iter().find(|(old_key, b)| {
+            !plan.values().any(|(used, _)| used == *old_key)
+                && !safe(root, baseline_path(b, old_key))
+                    .map(|p| p.exists())
+                    .unwrap_or(true)
+        });
+        if let Some((old_key, b)) = orphan {
+            plan.insert(key.clone(), ((*old_key).clone(), (*b).clone()));
+        }
+    }
+    plan
+}
+
+// finish_local_rename asks the server to move the entry the user renamed instead of uploading the
+// bytes again and deleting the old name. False means the server refused (or nothing was planned),
+// and the caller falls back to its ordinary upload path.
+fn finish_local_rename(
+    c: &Client,
+    a: &str,
+    s: &Settings,
+    plan: &HashMap<String, (String, Baseline)>,
+    st: &mut SyncState,
+    key: &str,
+    p: &str,
+    h: &str,
+    shared: &Shared,
+    app: &AppHandle,
+) -> Result<bool, String> {
+    let Some((old_key, old)) = plan.get(key) else {
+        return Ok(false);
+    };
+    let from = baseline_path(old, old_key).to_string();
+    let Some(renamed) = rename_remote(c, a, s, &from, p, &old.version)? else {
+        return Ok(false);
+    };
+    st.baseline.remove(old_key);
+    st.baseline.insert(
+        key.into(),
+        Baseline {
+            hash: h.into(),
+            version: renamed.version,
+            path: server_path(&renamed.to, p),
+        },
+    );
+    push(shared, app, "Info", "Rename", p, "Renamed remotely");
+    Ok(true)
+}
+
 fn delete_remote(
     c: &Client,
     a: &str,
@@ -3854,6 +3962,33 @@ mod tests {
         assert!(!better_remote(&remote("9", true), &remote("5", false)));
         assert!(better_remote(&remote("9", false), &remote("5", false)));
         assert!(!better_remote(&remote("5", false), &remote("9", false)));
+    }
+
+    #[test]
+    fn a_local_rename_is_paired_with_the_name_it_replaced() {
+        // The reported case: renaming a file on this PC reached the server as an upload of the new
+        // name plus a remote delete of the old one. The pairing below is what turns it into a move.
+        let root = temp_dir();
+        write(&root, "what.pdf", b"same bytes");
+        let h = hash(&root.join("what.pdf")).unwrap();
+        let mut st = SyncState::default();
+        st.baseline
+            .insert("what.pdf".into(), baseline(&h, "7", "what.pdf"));
+        // The rename already happened on disk: old name gone, new name present, same content.
+        fs::rename(root.join("what.pdf"), root.join("xmaxoxxp.pdf")).unwrap();
+        let mut local = BTreeMap::new();
+        local.insert("xmaxoxxp.pdf".to_string(), ("xmaxoxxp.pdf".to_string(), h.clone()));
+
+        let plan = planned_renames(&settings("http://127.0.0.1:1", ""), &root, &st, &local);
+        let (old_key, old) = plan.get("xmaxoxxp.pdf").expect("rename not paired");
+        assert_eq!(old_key, "what.pdf");
+        assert_eq!(old.version, "7");
+
+        // A copy that still exists next to the original is not a rename: both names are real.
+        write(&root, "what.pdf", b"same bytes");
+        assert!(planned_renames(&settings("http://127.0.0.1:1", ""), &root, &st, &local).is_empty());
+
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
