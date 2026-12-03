@@ -118,16 +118,28 @@ fn save_settings(
     Ok(snapshot)
 }
 
-// sign_in is the whole first-run experience: one password. The server is the one this build was
-// made for and the folder is the app's own default, so nothing else has to be chosen, and after
-// the first login the window is never needed again.
+// sign_in is the whole first-run experience: the address of the server to sync with, and its
+// password. The folder is the app's own default, so nothing else has to be chosen, and after the
+// first login the window is never needed again.
 #[tauri::command]
-fn sign_in(app: AppHandle, state: State<'_, AppState>, password: String) -> Result<Snapshot, String> {
+fn sign_in(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    server_url: String,
+    password: String,
+) -> Result<Snapshot, String> {
+    let server_url = server_url.trim().trim_end_matches('/').to_string();
+    if server_url.is_empty() {
+        return Err("Enter the server address".into());
+    }
     let password = password.trim().to_string();
     if password.is_empty() {
         return Err("Enter the server password".into());
     }
-    let settings = sync::defaults();
+    let settings = Settings {
+        server_url,
+        ..sync::defaults()
+    };
     sync::validate(&settings)?;
     let first_bind = sync::is_new_binding(&settings);
     if first_bind {

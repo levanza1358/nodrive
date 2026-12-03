@@ -159,7 +159,10 @@ root.innerHTML = `
     <form id="setupForm" class="panel setup-card" novalidate>
       <div class="brand"><img class="brand-mark" src="${logo}" alt="" width="34" height="34"><strong>NoDrive</strong></div>
       <h1 id="setupTitle">Sign in</h1>
-      <p class="subtitle">Enter your server password once. Your files appear in the NoDrive folder in Explorer.</p>
+      <p class="subtitle">Enter your server address and password once. Your files appear in the NoDrive folder in Explorer.</p>
+      <label for="setupServerUrl">Server address</label>
+      <input id="setupServerUrl" name="setupServerUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required autocomplete="url">
+      <p class="field-help">NoDrive server installed on your own machine or VPS. HTTPS is required except for localhost.</p>
       <label for="setupPassword">Password</label>
       <div class="password-field"><input id="setupPassword" name="setupPassword" type="password" autocomplete="current-password" required><button id="setupShowPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div>
       <p class="field-help">Stored in <span id="setupSecretStore">this computer's credential store</span>. This window will not open again.</p>
@@ -513,7 +516,10 @@ async function submitSetup(event: SubmitEvent) {
   element("setupResult").textContent = "Signing in…";
   setupError("");
   try {
-    const value = await invoke<Snapshot>("sign_in", { password: element<HTMLInputElement>("setupPassword").value });
+    const value = await invoke<Snapshot>("sign_in", {
+      serverUrl: element<HTMLInputElement>("setupServerUrl").value.trim(),
+      password: element<HTMLInputElement>("setupPassword").value,
+    });
     render(value);
     toast("Signed in. Files are syncing in the NoDrive folder.");
   } catch (error) {
@@ -653,6 +659,7 @@ async function initialize() {
     element("autostartResetHint").textContent = info.autostart.toLowerCase();
     element<HTMLInputElement>("syncFolder").placeholder = syncFolderPlaceholder();
     element("setupSecretStore").textContent = info.secret_store;
+    element<HTMLInputElement>("setupServerUrl").placeholder = "https://drive.example.com";
   } catch {
     platform.os = "";
   }

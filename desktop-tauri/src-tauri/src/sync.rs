@@ -305,10 +305,10 @@ pub struct Runtime {
 
 pub type Shared = Arc<Mutex<Runtime>>;
 
-// The client is installed to talk to one server, so the user only signs in: no address to type,
-// no folder to pick, the same way a workspace app works after its first login.
+// A fresh install has no server yet. It is never assumed: anyone may run their own, so the address
+// is the one thing setup must ask for.
 fn default_server() -> String {
-    "https://nodrive.miraya.my.id".into()
+    String::new()
 }
 fn default_folder() -> String {
     dirs::home_dir()
@@ -4288,14 +4288,17 @@ mod tests {
     }
 
     #[test]
-    fn defaults_pass_validation() {
+    fn defaults_are_a_folder_without_a_server_yet() {
         let d = defaults();
         assert!(!d.sync_folder.is_empty());
         assert!(d.include_roots.is_empty());
         assert!(d.exclude_patterns.is_empty());
         assert_eq!(d.bandwidth_limit_kib, 0);
         assert_eq!(d.schedule_interval_minutes, 0);
-        assert!(validate(&d).is_ok());
+        // Anyone may run their own server, so a fresh install has none to assume.
+        assert!(d.server_url.is_empty());
+        assert!(validate(&d).is_err());
+        assert!(validate(&Settings { server_url: "https://drive.example.com".into(), ..d }).is_ok());
     }
 
     #[test]
