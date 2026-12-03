@@ -32,7 +32,8 @@ body { min-width: 0; height: 100vh; overflow: hidden; background: var(--surface)
 
 .summary-feed { display: flex; flex: 1; flex-direction: column; min-height: 0; padding: 13px 14px 0; }
 .summary-feed-title { margin: 0 0 6px; color: var(--muted); font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
-.summary-list { flex: 1; min-height: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; }
+/* Five rows do not fit the space left over, so the list scrolls instead of clipping the fifth. */
+.summary-list { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; border: 1px solid var(--border); border-radius: 8px; }
 .summary-row { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-bottom: 1px solid var(--border); }
 .summary-row:last-child { border-bottom: 0; }
 .summary-row .activity-icon { flex-shrink: 0; width: 24px; height: 24px; }
