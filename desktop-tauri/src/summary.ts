@@ -103,9 +103,9 @@ function render(value: Snapshot) {
         <button id="toggleButton" class="button ${value.running ? "secondary" : "primary"}" type="button">${value.running ? "Pause sync" : "Resume sync"}</button>
       </div>
       <nav class="summary-links" aria-label="Open in">
-        <button class="link-button" id="openClientButton" type="button">${icon("overview")}<span>Open</span></button>
-        <button class="link-button" id="openFolderButton" type="button">${icon("folder")}<span>Open folder</span></button>
-        <button class="link-button" id="openWebButton" type="button">${icon("link")}<span>Open web</span></button>
+        <button class="link-button" id="openClientButton" type="button">Client</button>
+        <button class="link-button" id="openFolderButton" type="button">Folder</button>
+        <button class="link-button" id="openWebButton" type="button">Remote</button>
       </nav>
     </div>`;
   root!.querySelector("#openClientButton")?.addEventListener("click", () => void invoke("open_main"));

@@ -50,7 +50,5 @@ body { min-width: 0; height: 100vh; overflow: hidden; background: var(--surface)
 
 /* Small, evenly sized targets: the panel is a shortcut strip, not a toolbar. */
 .summary-links { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px; padding: 0 14px 14px; }
-.link-button { display: flex; align-items: center; justify-content: center; gap: 5px; min-width: 0; height: 28px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text-strong); font-size: 11px; font-weight: 600; white-space: nowrap; transition: border-color .16s var(--ease), background-color .16s var(--ease); }
-.link-button .ico { flex-shrink: 0; font-size: 13px; color: var(--blue); }
+.link-button { display: flex; align-items: center; justify-content: center; min-width: 0; height: 26px; padding: 0 8px; border: 1px solid var(--border); border-radius: 7px; background: var(--surface); color: var(--text-strong); font-size: 11px; font-weight: 600; white-space: nowrap; transition: border-color .16s var(--ease), background-color .16s var(--ease); }
 .link-button:hover { border-color: color-mix(in srgb, var(--blue) 34%, var(--border)); background: var(--surface-soft); }
-.link-button span { overflow: hidden; text-overflow: ellipsis; }
