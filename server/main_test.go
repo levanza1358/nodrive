@@ -298,7 +298,7 @@ func TestTombstoneAndRecreate(t *testing.T) {
 		t.Fatalf("recreate failed: %d %s", w.Code, w.Body.String())
 	}
 	b, err := os.ReadFile(filepath.Join(state, "state.json"))
-	if err != nil || !bytes.Contains(b, []byte(`"action": "delete"`)) {
+	if err != nil || !bytes.Contains(b, []byte(`"action":"delete"`)) {
 		t.Fatal("delete change was not persisted", err)
 	}
 }
@@ -2404,5 +2404,57 @@ func TestDeletingAFolderWhoseDirectoryIsGoneRetiresItsRows(t *testing.T) {
 	s.mu.Unlock()
 	if !folder.Deleted || !file.Deleted || !deep.Deleted || !gone.Deleted {
 		t.Fatalf("rows under a deleted folder left live: %#v %#v %#v %#v", folder, file, deep, gone)
+	}
+}
+
+func TestPruningTombstonesKeepsWhatAClientStillNeeds(t *testing.T) {
+	s, _, _ := testServer(t)
+	old := time.Now().UTC().Add(-48 * time.Hour)
+	// Announced: a retained change row still names this path, so a replaying client needs the row.
+	s.meta.Files["announced.txt"] = fileState{Version: "2", Deleted: true, ModifiedAt: old}
+	s.meta.Changes = append(s.meta.Changes, change{ID: "2", Path: "announced.txt", Action: "delete", Version: "2"})
+	// Restorable: a version blob holds its content, so the recycle bin can bring it back.
+	s.meta.Files["restorable.txt"] = fileState{Version: "3", Deleted: true, Recycled: true, Explicit: true, ModifiedAt: old}
+	s.meta.Versions["restorable.txt"] = []versionEntry{{Blob: "3-x", Version: "3"}}
+	// Recent: a delete from the last day stays, so a client that is a little behind still learns it.
+	s.meta.Files["recent.txt"] = fileState{Version: "4", Deleted: true, ModifiedAt: time.Now().UTC()}
+	// Dead: nothing announces it, nothing can restore it, it is two days old.
+	s.meta.Files["dead.txt"] = fileState{Version: "5", Deleted: true, ModifiedAt: old}
+	s.meta.Directories["dead-dir"] = directoryState{Version: "6", Deleted: true, ModifiedAt: old}
+	s.meta.Directories["live-dir"] = directoryState{Version: "7", ModifiedAt: time.Now().UTC()}
+
+	s.mu.Lock()
+	s.pruneMetaUnlocked()
+	s.mu.Unlock()
+
+	for _, path := range []string{"announced.txt", "restorable.txt", "recent.txt"} {
+		if _, ok := s.meta.Files[path]; !ok {
+			t.Fatalf("%s was pruned but a client or the recycle bin still needs it", path)
+		}
+	}
+	if _, ok := s.meta.Files["dead.txt"]; ok {
+		t.Fatal("a tombstone nothing can use was kept")
+	}
+	if _, ok := s.meta.Directories["dead-dir"]; ok {
+		t.Fatal("a dead folder tombstone was kept")
+	}
+	if _, ok := s.meta.Directories["live-dir"]; !ok {
+		t.Fatal("a live folder was pruned")
+	}
+}
+
+func TestPruningKeepsAFolderWhoseLeftoverIsStillOnDisk(t *testing.T) {
+	s, data, _ := testServer(t)
+	if err := os.MkdirAll(filepath.Join(data, "leftover"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// The row has to survive: it is what tells a move that this name is free, and removing it
+	// would leave the directory on disk with no way to reuse the path.
+	s.meta.Directories["leftover"] = directoryState{Version: "8", Deleted: true, ModifiedAt: time.Now().UTC().Add(-48 * time.Hour)}
+	s.mu.Lock()
+	s.pruneMetaUnlocked()
+	s.mu.Unlock()
+	if _, ok := s.meta.Directories["leftover"]; !ok {
+		t.Fatal("a folder tombstone was pruned while its directory is still on disk")
 	}
 }

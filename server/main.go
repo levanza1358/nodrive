@@ -389,7 +389,10 @@ func (s *server) saveMetaUnlocked() error {
 	// Bound the log on every write, not just at startup: a long-running server otherwise grows
 	// state.json without limit and the oldest rows a client still needs get pushed out.
 	s.pruneMetaUnlocked()
-	b, e := json.MarshalIndent(s.meta, "", "  ")
+	// Compact JSON: this runs on every mutation while the write lock is held, and indentation cost
+	// most of the marshal time on an 8 MB state (81 ms indented vs 34 ms compact). Nobody reads
+	// state.json by hand; jq handles it either way.
+	b, e := json.Marshal(s.meta)
 	if e != nil {
 		return e
 	}
@@ -2942,12 +2945,94 @@ func (s *server) purgeExpiredTrashUnlocked(now time.Time) {
 	}
 }
 
-// pruneMetaUnlocked bounds state.json growth at startup: change history is capped and
-// tombstones without version blobs are dropped, since nothing can read them anymore.
+// pruneMetaUnlocked bounds state.json on every write: the change log is capped, and deletion rows
+// nothing can still need are dropped. Both feed the marshal cost paid under the write lock on every
+// mutation, so keeping them small is a latency fix, not housekeeping.
 func (s *server) pruneMetaUnlocked() {
-	const maxChanges = 20000
+	// The log is re-marshalled on every mutation while the write lock is held, so its length is a
+	// direct cost on each PUT/DELETE/rename. A client whose cursor falls off the end is told
+	// "truncated" and rebuilds from the manifest, which is the designed path for a device that has
+	// been away, so a shorter log trades one cheap full listing for a smaller per-write state.
+	const maxChanges = 5000
 	if len(s.meta.Changes) > maxChanges {
 		s.meta.Changes = append([]change(nil), s.meta.Changes[len(s.meta.Changes)-maxChanges:]...)
+	}
+	s.pruneTombstonesUnlocked()
+}
+
+// pruneTombstonesUnlocked drops deletion rows nothing can still need, so state.json and the
+// manifest do not grow with every file ever deleted: the live instance had 11.6k tombstones for 41
+// live files, which made every mutation marshal 8 MB and every manifest 2.1 MB.
+//
+// A tombstone is still needed when a retained change row announces it (a client may replay that
+// delete), when a version blob holds restorable content, or when it belongs to the recycle bin.
+// Everything else is history: a client that comes back after its cursor fell off the log is told
+// "truncated" and rebuilds from the manifest, where a missing path already means "not on the
+// server" and removes the local copy.
+func (s *server) pruneTombstonesUnlocked() {
+	if len(s.meta.Changes) == 0 && len(s.meta.Files) == 0 {
+		return
+	}
+	announced := make(map[string]bool, len(s.meta.Changes))
+	for _, c := range s.meta.Changes {
+		announced[c.Path] = true
+	}
+	// A tombstone whose ancestor folder is still in the recycle bin is part of a restorable tree.
+	recycled := make(map[string]bool)
+	for path, dir := range s.meta.Directories {
+		if dir.Deleted && dir.Recycled {
+			recycled[path] = true
+		}
+	}
+	// A tombstone whose ancestor folder is still in the recycle bin is part of a restorable tree.
+	// Only a folder that actually holds archived content counts: an emptied bin leaves recycled
+	// flags behind with nothing to restore, and treating those as protection kept 7.5k dead rows
+	// (and their 2 MB manifest) alive forever.
+	restorable := make(map[string]bool)
+	for path := range s.meta.Versions {
+		parts := strings.Split(path, "/")
+		for i := 1; i < len(parts); i++ {
+			restorable[strings.Join(parts[:i], "/")] = true
+		}
+	}
+	old := time.Now().UTC().Add(-24 * time.Hour)
+	// A tombstone whose ancestor folder is still in the recycle bin is part of a restorable tree.
+	underRecycled := func(path string) bool {
+		for i := strings.LastIndex(path, "/"); i > 0; i = strings.LastIndex(path[:i], "/") {
+			if recycled[path[:i]] && restorable[path[:i]] {
+				return true
+			}
+		}
+		return false
+	}
+	for path, st := range s.meta.Files {
+		if !st.Deleted || announced[path] || st.Recycled || st.Explicit || underRecycled(path) {
+			continue
+		}
+		if len(s.meta.Versions[path]) > 0 || st.ModifiedAt.IsZero() || st.ModifiedAt.After(old) {
+			continue
+		}
+		delete(s.meta.Files, path)
+	}
+	for path, dir := range s.meta.Directories {
+		if !dir.Deleted || announced[path] || underRecycled(path) {
+			continue
+		}
+		// A bin entry stays while anything below it can still be restored.
+		if dir.Recycled && dir.Explicit && restorable[path] {
+			continue
+		}
+		if dir.ModifiedAt.IsZero() || dir.ModifiedAt.After(old) {
+			continue
+		}
+		// The physical folder may still be on disk; dropping the row is what strands it, so leave
+		// the tombstone alone in that case.
+		if physical, err := s.safePath(path, false); err == nil {
+			if _, err := os.Stat(physical); err == nil {
+				continue
+			}
+		}
+		delete(s.meta.Directories, path)
 	}
 }
 
