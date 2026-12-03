@@ -1734,6 +1734,22 @@ fn full_reconcile(
                     delete_remote(client, auth, settings, &p, &r, &mut state, key, shared, app)?;
                 }
             }
+            // Deleted locally while the server also changed the file. The local bytes are already
+            // gone, so there is nothing to preserve; the server edit is the only copy left, so
+            // restore it instead of leaving this path without an arm (a silent, endless no-op).
+            (Some(_), None, Some((p, r)), _, true) if !r.deleted => {
+                push(
+                    shared,
+                    app,
+                    "Warning",
+                    "Sync",
+                    &p,
+                    "Deleted locally but changed on the server; restoring the server copy",
+                );
+                download(
+                    client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
+                )?;
+            }
             (Some(_), _, Some((p, r)), false, true) if !r.deleted => download(
                 client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
             )?,
@@ -3093,11 +3109,17 @@ fn sanitize_machine(name: &str) -> String {
     }
 }
 
-fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<bool, String> {
+// What happened to a local edit when it had to be set aside.
+enum Preserved {
+    Saved(String),
+    // The file is open, so its bytes are still in place: the caller must leave this path alone and
+    // retry on a later cycle. The string is the rename error, kept for the activity log.
+    Open(String),
+}
+
+// preserve_local moves one local edit aside to a free conflict name and reports where it landed.
+fn preserve_local(root: &Path, p: &str) -> Result<Preserved, String> {
     let source = safe(root, p)?;
-    if !source.exists() {
-        return Ok(true);
-    }
     let stem = source
         .file_stem()
         .and_then(|x| x.to_str())
@@ -3107,57 +3129,70 @@ fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<bo
         .and_then(|x| x.to_str())
         .map(|x| format!(".{x}"))
         .unwrap_or_default();
-    let parent = source.parent().unwrap();
+    let parent = source.parent().ok_or("No parent folder")?;
     let machine = machine_name();
+    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
     for i in 0..1000 {
         let n = if i == 0 { "".into() } else { format!("-{i}") };
-        let target = parent.join(format!(
-            "{stem} (conflict {machine} {}{n}){ext}",
-            Utc::now().format("%Y%m%d-%H%M%S")
-        ));
+        let target = parent.join(format!("{stem} (conflict {machine} {stamp}{n}){ext}"));
         if !target.exists() {
+            // An open file cannot be moved aside. Leave the local copy untouched and retry next
+            // cycle; download/delete callers rely on this to protect local edits.
             if let Err(error) = fs::rename(&source, &target) {
-                // An open file cannot be moved aside. Leave the local copy untouched and retry
-                // next cycle; download/delete callers rely on this to protect local edits.
                 if is_transient_io_error(&error) {
-                    push(
-                        shared,
-                        app,
-                        "Warning",
-                        "Conflict",
-                        p,
-                        format!("File is open; cannot preserve a copy yet: {error}"),
-                    );
-                    // false: the local bytes are still in place. The caller must not overwrite or
-                    // delete them; it skips this path and retries on a later cycle.
-                    return Ok(false);
+                    return Ok(Preserved::Open(error.to_string()));
                 }
                 return Err(error.to_string());
             }
-            let saved_as = target
-                .strip_prefix(root)
-                .map(|x| x.to_string_lossy().replace('\\', "/"))
-                .unwrap_or_default();
-            let mut item = entry(
-                "Warning",
-                "Conflict",
-                p,
-                format!(
-                    "Conflict preserved as {}",
-                    target.file_name().unwrap().to_string_lossy()
-                ),
-            );
-            item.saved_as = saved_as;
-            if let Ok(mut rt) = shared.lock() {
-                upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
-                upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
-                let _ = append_log(&item);
-                let _ = app.emit("state-changed", rt.snapshot.clone());
-            }
-            return Ok(true);
+            return Ok(Preserved::Saved(
+                target
+                    .strip_prefix(root)
+                    .map(|x| x.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default(),
+            ));
         }
     }
     Err("Cannot allocate conflict filename".into())
+}
+
+fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<bool, String> {
+    let source = safe(root, p)?;
+    if !source.exists() {
+        return Ok(true);
+    }
+    let saved_as = match preserve_local(root, p)? {
+        Preserved::Saved(saved_as) => saved_as,
+        // false: the local bytes are still in place. The caller must not overwrite or delete them;
+        // it skips this path and retries on a later cycle.
+        Preserved::Open(error) => {
+            push(
+                shared,
+                app,
+                "Warning",
+                "Conflict",
+                p,
+                format!("File is open; cannot preserve a copy yet: {error}"),
+            );
+            return Ok(false);
+        }
+    };
+    let mut item = entry(
+        "Warning",
+        "Conflict",
+        p,
+        format!(
+            "Conflict preserved as {}",
+            saved_as.rsplit('/').next().unwrap_or(&saved_as)
+        ),
+    );
+    item.saved_as = saved_as;
+    if let Ok(mut rt) = shared.lock() {
+        upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
+        upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
+        let _ = append_log(&item);
+        let _ = app.emit("state-changed", rt.snapshot.clone());
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -3702,6 +3737,57 @@ mod tests {
 
         assert!(apply_conflict_choice(&root, "a.txt", "../escape.txt", "keep_mine").is_err());
         assert!(apply_conflict_choice(&root, "a.txt", "a (conflict dev 20260101-000000).txt", "bogus").is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn offline_edit_survives_a_reconnect_that_brings_a_newer_server_edit() {
+        // The reported case: PC1 was online and changed a.txt, PC2 was offline and edited the same
+        // file, then PC2 reconnects. PC2's bytes must end up in a conflict copy while the canonical
+        // path carries the server version — never overwritten, never silently lost.
+        let root = temp_dir();
+        write(&root, "a.txt", b"synced");
+        let synced = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
+        write(&root, "a.txt", b"local edit offline on PC2");
+
+        // What the manifest reports for a.txt after PC1's edit.
+        let remote = hash_of(b"server edit from PC1");
+        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&synced), Some(&remote)).unwrap());
+
+        let saved_as = match preserve_local(&root, "a.txt").unwrap() {
+            Preserved::Saved(saved_as) => saved_as,
+            Preserved::Open(error) => panic!("unexpected open-file error: {error}"),
+        };
+        assert!(!root.join("a.txt").exists());
+
+        // download() then writes the server version to the canonical path.
+        write(&root, "a.txt", b"server edit from PC1");
+        assert_eq!(fs::read(root.join(&saved_as)).unwrap(), b"local edit offline on PC2");
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"server edit from PC1");
+        // Conflict names stay readable and carry the device, so the user knows whose edit it is.
+        let name = saved_as.rsplit('/').next().unwrap();
+        assert!(name.starts_with("a (conflict "), "unexpected conflict name {name}");
+        assert!(name.ends_with(").txt"), "unexpected conflict name {name}");
+
+        // keep_mine puts PC2's edit back on the canonical path; the next cycle uploads it over the
+        // version it recorded, which is how both edits end up on the server in turn.
+        apply_conflict_choice(&root, "a.txt", &saved_as, "keep_mine").unwrap();
+        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"local edit offline on PC2");
+        assert!(!root.join(&saved_as).exists());
+
+        // A second conflict at the same second must not reuse or clobber the first copy.
+        let saved = |root: &Path| match preserve_local(root, "a.txt").unwrap() {
+            Preserved::Saved(saved_as) => saved_as,
+            Preserved::Open(error) => panic!("unexpected open-file error: {error}"),
+        };
+        write(&root, "a.txt", b"another offline edit");
+        let first = saved(&root);
+        write(&root, "a.txt", b"third offline edit");
+        let second = saved(&root);
+        assert_ne!(first, second);
+        assert_eq!(fs::read(root.join(&first)).unwrap(), b"another offline edit");
+        assert_eq!(fs::read(root.join(&second)).unwrap(), b"third offline edit");
+
         fs::remove_dir_all(root).unwrap();
     }
 
