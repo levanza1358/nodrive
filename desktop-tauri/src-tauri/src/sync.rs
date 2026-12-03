@@ -511,8 +511,13 @@ pub const ACTIVITY_CAP: usize = 200;
 pub const ACTIVITY_TTL: i64 = 5 * 60;
 
 // How many local deletions one cycle may mirror to the server. A real bulk cleanup still finishes,
-// it just takes a few cycles; an accidental full-folder deletion stops before the server is emptied.
+// it just takes a few cycles; an accidental full-folder deletion stops long before the server is
+// emptied.
 const DELETE_BUDGET: usize = 100;
+// A cycle that would remove this share of everything tracked is not a cleanup, it is a folder that
+// came up empty (unmounted drive, a restore still running, the wrong path). Nothing is deleted
+// until the folder lists the files again; the remaining deletions follow once it does.
+const DELETE_WIPE_SHARE: usize = 5;
 
 fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) -> Activity {
     Activity {
@@ -1142,6 +1147,37 @@ impl DeleteAllowance {
         }
     }
 
+    // Missing counts tracked files that are absent from the local listing right now. A move counts
+    // as missing too, so a rename of everything is held for one cycle: the cost is a pause, the
+    // alternative is mirroring a folder that lost its contents.
+    fn wipes(&self, scan: &Scan) -> bool {
+        let tracked = scan.baseline.len();
+        if tracked < DELETE_WIPE_SHARE {
+            return false;
+        }
+        let mut missing = 0;
+        for key in scan.baseline.keys() {
+            if scan.files.contains_key(key) || scan.unreadable.contains_key(key) {
+                continue;
+            }
+            // A parent that is gone from the listing means the whole subtree went with it, which is
+            // the wipe this guard exists for. An empty parent that is still listed is the
+            // unmounted-drive case, and it must be caught, so that path is not skipped either.
+            let gone = key
+                .rfind('/')
+                .map(|i| &key[..i])
+                .is_some_and(|parent| !scan.dirs.contains_key(parent));
+            if gone {
+                continue;
+            }
+            missing += 1;
+            if missing * DELETE_WIPE_SHARE >= tracked {
+                return true;
+            }
+        }
+        false
+    }
+
     // None is a yes. Some is the reason this path waits for a later cycle.
     fn allow(&mut self) -> Option<&str> {
         if let Some(reason) = self.blocked.as_deref() {
@@ -1193,6 +1229,17 @@ fn take_deletion(
     }
     if relocated(scan, tracked, path) {
         push(shared, app, "Info", "Moved", path, "Moved");
+        return false;
+    }
+    if deletes.wipes(scan) {
+        push(
+            shared,
+            app,
+            "Error",
+            "Sync",
+            path,
+            "Deletions paused: the sync folder is missing most of its files. Nothing will be deleted on the server until they reappear.",
+        );
         return false;
     }
     match deletes.allow() {
@@ -3511,6 +3558,33 @@ mod tests {
             assert!(deletes.allow().is_none());
         }
         assert!(deletes.allow().is_some());
+    }
+
+    // A folder that lost most of its files is not a cleanup: every deletion waits.
+    #[test]
+    fn a_folder_missing_most_of_its_files_deletes_nothing() {
+        let mut scan = Scan::default();
+        scan.files.insert("kept.txt".into(), ("kept.txt".into(), "h".into()));
+        for name in ["a", "b", "c", "d", "e"] {
+            scan.baseline.insert(
+                name.into(),
+                Baseline { hash: "h".into(), version: "1".into(), path: name.into() },
+            );
+        }
+        assert!(DeleteAllowance::new(&scan).wipes(&scan));
+
+        // One deletion in ten is a cleanup, not a wipe.
+        let mut one = Scan::default();
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            one.files.insert(name.into(), (name.into(), "h".into()));
+        }
+        for name in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"] {
+            one.baseline.insert(
+                name.into(),
+                Baseline { hash: "h".into(), version: "1".into(), path: name.into() },
+            );
+        }
+        assert!(!DeleteAllowance::new(&one).wipes(&one));
     }
 
     #[test]
