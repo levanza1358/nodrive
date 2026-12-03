@@ -1783,12 +1783,18 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			errorJSON(w, 500, "rename_failed", "cannot rename file")
 			return
 		}
-		deleted, _, e := s.mutateUnlocked(from, "delete", "", 0)
-		if e != nil {
-			errorJSON(w, 500, "storage_error", "cannot persist rename")
-			return
-		}
-		created, _, e := s.mutateUnlocked(to, "upload", old.Hash, old.Size)
+		// mutateUnlocked would append a delete plus an upload row, which a client applies as a
+		// download and a local delete. One move row says exactly what happened. The id is fresh
+		// because a client filters on `id > cursor`; the file keeps its own version, as its bytes
+		// did not change.
+		s.meta.Files[from] = fileState{Version: old.Version, Hash: old.Hash, Size: old.Size, Deleted: true, ModifiedAt: time.Now().UTC()}
+		s.meta.NextID++
+		delVer := strconv.FormatInt(s.meta.NextID, 10)
+		s.meta.Changes = append(s.meta.Changes, change{ID: delVer, Path: from, Action: "delete", Version: delVer, IsDirectory: false, Timestamp: time.Now().UTC()})
+		s.meta.Files[to] = old
+		s.meta.NextID++
+		id := strconv.FormatInt(s.meta.NextID, 10)
+		s.meta.Changes = append(s.meta.Changes, change{ID: id, Path: to, From: from, Action: "rename", Version: old.Version, Hash: old.Hash, Timestamp: time.Now().UTC()})
 		if e != nil {
 			errorJSON(w, 500, "storage_error", "cannot persist rename")
 			return
@@ -1800,7 +1806,7 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			delete(s.meta.Versions, from)
 			s.meta.Versions[to] = versions
 		}
-		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": deleted.Version, "version": created.Version, "hash": old.Hash})
+		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": old.Version, "version": old.Version, "hash": old.Hash})
 		return
 	}
 	if _, exists := s.meta.Directories[to]; exists {

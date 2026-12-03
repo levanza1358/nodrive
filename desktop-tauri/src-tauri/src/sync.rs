@@ -1652,7 +1652,12 @@ fn full_reconcile(
     let mut deletes = deletes_for(&scan, tracked_count(settings, &state), confirmed_empty, shared, app);
     // Local renames go to the server as one move. Doing this before the per-path loop keeps a
     // single user action from being reported as an upload plus a deletion.
-    let renames = planned_renames(settings, root, &state, local);
+    let mut renames = planned_renames(settings, root, &state, local);
+    // A file moved into or out of a folder keeps its name, so plan those first: they are the safe
+    // pairs, and anything taken here cannot be claimed by the broader content match.
+    for (key, planned) in planned_folder_moves(settings, root, &state, local) {
+        renames.entry(key).or_insert(planned);
+    }
     let mut settled: HashMap<String, ()> = HashMap::new();
     for (key, (old_key, _)) in &renames {
         let Some((p, h)) = local.get(key) else { continue };
@@ -2091,7 +2096,10 @@ fn incremental_reconcile(
     // Upload side: scan local files that differ from baseline
     let scan = scan_local(settings, root, shared, app);
     let local = &scan.files;
-    let renames = planned_renames(settings, root, &state, local);
+    let mut renames = planned_renames(settings, root, &state, local);
+    for (key, planned) in planned_folder_moves(settings, root, &state, local) {
+        renames.entry(key).or_insert(planned);
+    }
     for (key, (p, h)) in local {
         if renames.contains_key(key)
             && finish_local_rename(
@@ -3033,6 +3041,45 @@ fn planned_renames(
                 && !safe(root, baseline_path(b, old_key))
                     .map(|p| p.exists())
                     .unwrap_or(true)
+        });
+        if let Some((old_key, b)) = orphan {
+            plan.insert(key.clone(), ((*old_key).clone(), (*b).clone()));
+        }
+    }
+    plan
+}
+
+// planned_folder_moves pairs a folder the user dragged elsewhere with the baseline file it carried
+// with it: same bytes, same file name, only the parent changed. The broad content match above is
+// kept for a rename, but a move must preserve the leaf name; reusing it here would let a dropped
+// "notes.docx" take over an unrelated vanished "old.docx" that happens to hold the same bytes.
+fn planned_folder_moves(
+    settings: &Settings,
+    root: &Path,
+    st: &SyncState,
+    local: &BTreeMap<String, (String, String)>,
+) -> HashMap<String, (String, Baseline)> {
+    let mut by_hash: HashMap<String, Vec<(&String, &Baseline)>> = HashMap::new();
+    for (old_key, b) in &st.baseline {
+        if local.contains_key(old_key) || !has_remote_content(b) || !is_included(settings, old_key) {
+            continue;
+        }
+        by_hash.entry(b.hash.to_lowercase()).or_default().push((old_key, b));
+    }
+    let mut plan: HashMap<String, (String, Baseline)> = HashMap::new();
+    for (key, (p, hash)) in local {
+        if st.baseline.contains_key(key) {
+            continue;
+        }
+        let Some(candidates) = by_hash.get(&hash.to_lowercase()) else {
+            continue;
+        };
+        let orphan = candidates.iter().find(|(old_key, b)| {
+            let from = baseline_path(b, old_key);
+            let same_leaf = from.rsplit('/').next() == p.rsplit('/').next();
+            same_leaf
+                && !plan.values().any(|(used, _)| used == *old_key)
+                && !safe(root, from).map(|path| path.exists()).unwrap_or(true)
         });
         if let Some((old_key, b)) = orphan {
             plan.insert(key.clone(), ((*old_key).clone(), (*b).clone()));
@@ -3987,6 +4034,34 @@ mod tests {
         // A copy that still exists next to the original is not a rename: both names are real.
         write(&root, "what.pdf", b"same bytes");
         assert!(planned_renames(&settings("http://127.0.0.1:1", ""), &root, &st, &local).is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_move_keeps_the_name_it_was_dragged_under() {
+        // Dragging a file into or out of a folder reports the same pair as a rename, but the leaf
+        // name survives. Pairing by content alone would let a moved "notes.docx" take over an
+        // unrelated vanished "old.docx" holding identical bytes.
+        let root = temp_dir();
+        write(&root, "notes.docx", b"same bytes");
+        let h = hash(&root.join("notes.docx")).unwrap();
+        let mut st = SyncState::default();
+        st.baseline
+            .insert("notes.docx".into(), baseline(&h, "3", "notes.docx"));
+        // An unrelated name that vanished this cycle with the same content.
+        st.baseline
+            .insert("old.docx".into(), baseline(&h, "4", "old.docx"));
+        fs::create_dir_all(root.join("What is that")).unwrap();
+        fs::rename(root.join("notes.docx"), root.join("What is that/notes.docx")).unwrap();
+        let mut local = BTreeMap::new();
+        local.insert(
+            "what is that/notes.docx".to_string(),
+            ("What is that/notes.docx".to_string(), h.clone()),
+        );
+
+        let plan = planned_folder_moves(&settings("http://127.0.0.1:1", ""), &root, &st, &local);
+        assert_eq!(plan.get("what is that/notes.docx").unwrap().0, "notes.docx");
 
         fs::remove_dir_all(root).unwrap();
     }

@@ -1649,6 +1649,32 @@ func TestRenameKeepsStoredSpellingOfParentDirectories(t *testing.T) {
 	}
 }
 
+func TestFileMoveIsOneRenameChange(t *testing.T) {
+	s, _, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Files["a.txt"].Version
+	before := len(s.meta.Changes)
+	w := call(s.v1Rename, "POST", "/api/v1/rename", `{"from":"a.txt","to":"Folder/a.txt","version":"`+version+`"}`)
+	if w.Code != 200 {
+		t.Fatalf("move failed: %d %s", w.Code, w.Body.String())
+	}
+	if st := s.meta.Files["Folder/a.txt"]; st.Version != version {
+		t.Fatalf("the move rewrote the file version: %#v", st)
+	}
+	var sawRename bool
+	for _, c := range s.meta.Changes[before:] {
+		if c.Action == "upload" {
+			t.Fatalf("move was reported as an upload: %#v", s.meta.Changes[before:])
+		}
+		if c.Action == "rename" && c.From == "a.txt" && c.Path == "Folder/a.txt" {
+			sawRename = true
+		}
+	}
+	if !sawRename {
+		t.Fatalf("move produced no rename change: %#v", s.meta.Changes[before:])
+	}
+}
+
 func TestStartupDropsTombstoneThatOnlyDiffersInCase(t *testing.T) {
 	s, data, state := testServer(t)
 	request(s, "PUT", "/api/v1/files/Test/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
