@@ -463,7 +463,9 @@ pub fn load() -> Runtime {
         history.last_sync = Some(last.time.clone());
     }
     // Prune after deriving last_sync: the newest row may be exactly the one that expires.
-    prune_activity(&mut history.activity, Utc::now().timestamp());
+    let now = Utc::now().timestamp();
+    prune_activity(&mut history.activity, now);
+    prune_activity(&mut history.conflicts, now);
     Runtime {
         snapshot: Snapshot {
             status: if running { "Syncing" } else { "Paused" }.into(),
@@ -529,11 +531,16 @@ fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) ->
     }
 }
 
-// prune_activity ages rows out of a feed. Conflicts and in-flight transfers never expire. Rows
-// written before `created` existed carry 0; read_history backfills them from the displayed time.
+// prune_activity ages rows out of a feed. A preserved conflict copy and an in-flight transfer never
+// expire, because both are work the user still has to act on. A Conflict row without `saved_as` is
+// only the "file is open, retrying" warning: nothing was set aside, so it ages out like any other
+// row instead of sticking in the Conflicts list forever with both buttons disabled.
 fn prune_activity(list: &mut Vec<Activity>, now: i64) {
     list.retain(|x| {
-        x.active || x.category == "Conflict" || x.created == 0 || now - x.created < ACTIVITY_TTL
+        x.active
+            || (x.category == "Conflict" && !x.saved_as.is_empty())
+            || x.created == 0
+            || now - x.created < ACTIVITY_TTL
     });
 }
 
@@ -592,7 +599,9 @@ fn load_history(settings: &Settings) -> History {
 // be misleading.
 pub fn refresh_history(snapshot: &mut Snapshot) {
     let mut history = load_history(&snapshot.settings);
-    prune_activity(&mut history.activity, Utc::now().timestamp());
+    let now = Utc::now().timestamp();
+    prune_activity(&mut history.activity, now);
+    prune_activity(&mut history.conflicts, now);
     snapshot.last_sync = history.last_sync;
     snapshot.activity = history.activity;
     snapshot.failed = history.failed;
@@ -776,7 +785,9 @@ pub fn push(
         if level == "Error" {
             upsert(&mut rt.snapshot.failed, item.clone(), 100);
         }
-        if category == "Conflict" {
+        if category == "Conflict" && !item.saved_as.is_empty() {
+            // Only a real preserved copy belongs on the Conflicts page. The "file is open,
+            // retrying" warning carries no saved_as and no action, so it stays in the feed.
             upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
         }
         let _ = append_log(&item);
@@ -3521,13 +3532,17 @@ mod tests {
         };
         let mut running = aged("Info", "Download", "big.bin", now - ACTIVITY_TTL - 1);
         running.active = true;
+        // A preserved copy is work the user still owns; a bare "file is open" warning is not.
+        let mut preserved = aged("Warning", "Conflict", "dup.docx", now - ACTIVITY_TTL - 1);
+        preserved.saved_as = "dup (conflict PC2).docx".into();
         let mut list = vec![
             aged("Info", "Upload", "old.txt", now - ACTIVITY_TTL - 1),
             aged("Info", "Upload", "fresh.txt", now - 10),
             // The Failed tab keeps its own list, so a stale error still leaves the ticker.
             aged("Error", "Download", "locked.docx", now - ACTIVITY_TTL - 1),
             running,
-            aged("Warning", "Conflict", "dup.docx", now - ACTIVITY_TTL - 1),
+            preserved,
+            aged("Warning", "Conflict", "open.xlsx", now - ACTIVITY_TTL - 1),
             // Rows persisted before the timestamp existed must not vanish on upgrade.
             aged("Info", "Upload", "legacy.txt", 0),
         ];
