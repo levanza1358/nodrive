@@ -301,6 +301,14 @@ files, dirs = manifest()
 for rel in list(files):
     if rel.startswith(PREFIX + "/"):
         api("DELETE", f"/api/v1/files/{enc(rel)}", None, {"If-Match": f'"{files[rel]["version"]}"'})
+# Folders are their own rows; leaving them behind litters the server with empty entries that the
+# other device would then create locally on every sync.
+raw = json.loads(api("GET", "/api/v1/manifest")[1])
+for rel in sorted(p for p in (raw.get("directories") or {}) if p.startswith(PREFIX), reverse=True):
+    row = raw["directories"][rel]
+    if row.get("deleted"):
+        continue
+    api("DELETE", f"/api/v1/folders?path={urllib.parse.quote(rel, safe='')}", None, {"If-Match": f'"{row["version"]}"'})
 ok = not [p for p in tree(SYNC) if p.startswith(PREFIX + "/")]
 check("the stress prefix is cleaned up", ok)
 
