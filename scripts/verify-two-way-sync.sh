@@ -40,9 +40,9 @@ client_pull() {
     dir=$1
     cur=$(cat "$dir.cursor" 2>/dev/null || echo 0)
     auth "$BASE/api/v1/changes?after=$cur" >"$WORK/changes.json"
-    jq -r '.changes[] | [.change_id,.path,.action,.version,(.is_directory // false)] | @tsv' \
+    jq -r '.changes[] | [.change_id,.path,.action,.version,(.is_directory // false),(.hash // "")] | @tsv' \
         "$WORK/changes.json" | tr -d '\r' >"$WORK/list"
-    while IFS='	' read -r id path action version isdir; do
+    while IFS='	' read -r id path action version isdir hash; do
         case "$action" in
             upload|restore|mkdir)
                 if [ "$isdir" = "true" ]; then
@@ -84,6 +84,13 @@ client_pull() {
                 else
                     if [ -n "$from" ] && [ -f "$dir/$from" ]; then
                         mkdir -p "$(dirname "$dir/$path")"
+                        # A move takes over the destination name: bytes this device edited there
+                        # would be overwritten silently, so keep them as a conflict copy first.
+                        if [ -f "$dir/$path" ]; then
+                            dest_hash=$(sha256sum "$dir/$path" | cut -d' ' -f1)
+                            [ "$dest_hash" = "$hash" ] || mv "$dir/$path" \
+                                "$dir/$(basename "$path" .txt) (conflict copy).txt"
+                        fi
                         mv "$dir/$from" "$dir/$path"
                         old_hash=$(baseline_hash "$dir" "$from")
                         grep -v "^$from " "$dir.baseline" >"$dir.baseline.tmp" 2>/dev/null || true
@@ -138,6 +145,17 @@ client_push() {
         [ "$code" = "200" ] || fail "push $path -> $code"
         set_baseline "$dir" "$path" "$hash"
     done <"$WORK/local"
+    # Empty folders live only as directory rows, so a push has to carry them too: the desktop cycle
+    # does the same in both of its reconcile paths.
+    (cd "$dir" && find . -mindepth 1 -type d | sed 's|^\./||') >"$WORK/localdirs"
+    while read -r dpath; do
+        [ -n "$dpath" ] || continue
+        # A missing entry turns `.deleted` into null, so test for a live row explicitly: testing
+        # "!= true" skipped the create for every folder the server had never seen.
+        jq -e --arg p "$dpath" '(.directories[$p] != null) and ((.directories[$p].deleted // false) == false)' "$WORK/manifest.json" >/dev/null && continue
+        code=$(auth -o /dev/null -w '%{http_code}' -X POST -d "{\"path\":\"$dpath\"}" "$BASE/api/v1/folders")
+        case "$code" in 200|201) ;; *) fail "mkdir $dpath -> $code" ;; esac
+    done <"$WORK/localdirs"
     jq -r '.files | to_entries[] | select(.value.deleted != true) | [.key,.value.version] | @tsv' \
         "$WORK/manifest.json" | tr -d '\r' >"$WORK/remote"
     while IFS='	' read -r path version; do
@@ -232,6 +250,23 @@ client_pull "$B"
 [ -e "$B/move-me.txt" ] && fail "B kept the old name after the move"
 echo "OK: a server-side file move reaches a second device"
 
+# A move that lands on a name this device already uses with different bytes: the moved file wins the
+# name, and the local bytes survive as a conflict copy instead of being overwritten by the rename.
+printf 'moved onto a taken name' >"$A/src-two.txt"
+client_push "$A"
+client_pull "$B"
+[ -f "$B/src-two.txt" ] || fail "B did not receive src-two.txt"
+printf 'b local edit' >"$B/land.txt"
+ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["src-two.txt"].version')
+curl -sf -o /dev/null -H "Authorization: Bearer $TOKEN" -X POST \
+    -d "{\"from\":\"src-two.txt\",\"to\":\"land.txt\",\"version\":\"$ver\"}" \
+    "$BASE/api/v1/rename" || fail "move onto an unused server name was refused"
+client_pull "$B"
+[ "$(cat "$B/land.txt")" = "moved onto a taken name" ] || fail "B did not apply the move"
+[ "$(cat "$B/land (conflict copy).txt")" = "b local edit" ] || fail "the move overwrote B's own bytes"
+[ -e "$B/src-two.txt" ] && fail "B kept the source name after the move"
+echo "OK: a move never overwrites bytes a device already holds"
+
 # The same for a folder move: every child arrives as a rename, the source folder must disappear,
 # and a device that already held the tree must still hold it under the new name.
 mkdir -p "$A/box"
@@ -245,5 +280,15 @@ client_pull "$B"
 [ -f "$B/crate/inside.txt" ] || fail "B lost the files of the moved folder"
 [ -e "$B/box" ] && fail "B kept the old folder after the move"
 echo "OK: a server-side folder move reaches a second device"
+
+# An empty folder the user creates locally must reach the server and the other device, not wait for
+# a full reconcile. It exists only as a directory row, so it needs its own path through the cycle.
+mkdir -p "$A/empty-one"
+client_push "$A"
+auth "$BASE/api/v1/manifest" | jq -e '(.directories["empty-one"] != null) and (.directories["empty-one"].deleted != true)' >/dev/null ||
+    fail "a locally created empty folder was not announced"
+client_pull "$B"
+[ -d "$B/empty-one" ] || fail "B did not receive the empty folder"
+echo "OK: a locally created empty folder reaches the other device"
 
 echo "VERIFY_OK"

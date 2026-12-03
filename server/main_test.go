@@ -1687,12 +1687,17 @@ func TestFileMoveIsOneRenameChange(t *testing.T) {
 			t.Fatalf("the move published a change for its own source: %#v", c)
 		}
 	}
-	// Echoing the source version back would make the client store a stale version and every later
-	// delete would fail its precondition; the move must hand back its own id.
+	// The move must echo the file's own version, the one the manifest reports. Handing back the move
+	// id made the client store a version the server never lists, so its next delete was a 412.
 	var moved map[string]any
 	json.Unmarshal(w.Body.Bytes(), &moved)
-	if moved["version"] == version {
-		t.Fatalf("response repeats the source version instead of a move id: %v", moved)
+	if moved["version"] != version {
+		t.Fatalf("move returned %v instead of the file version %s", moved["version"], version)
+	}
+	// A delete using exactly what the move returned must succeed, not just match on paper.
+	w = request(s, "DELETE", "/api/v1/files/Folder/a.txt", nil, map[string]string{"If-Match": `"` + version + `"`})
+	if w.Code != 200 {
+		t.Fatalf("delete after a move failed: %d %s", w.Code, w.Body.String())
 	}
 	var sawRename bool
 	for _, c := range s.meta.Changes[before:] {
@@ -2318,5 +2323,86 @@ func TestMovingIntoAPreviouslyDeletedFolderIsAllowed(t *testing.T) {
 	s.mu.Unlock()
 	if dir.Deleted {
 		t.Fatalf("destination folder left deleted: %#v", dir)
+	}
+}
+
+// A row whose bytes and blobs are both gone cannot be read, but it must still be deletable:
+// refusing left the entry live forever (GET 404, DELETE 404, PUT 500) and no client could ever
+// settle it. Nothing is lost by retiring it, since no content exists anywhere.
+func TestDeletingARowWhoseBytesAreGoneRetiresIt(t *testing.T) {
+	s, data, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/lost.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Files["lost.txt"].Version
+	if err := os.Remove(filepath.Join(data, "lost.txt")); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	// No version history either, the state a file leaves behind when it vanished outside NoDrive.
+	delete(s.meta.Versions, "lost.txt")
+	s.mu.Unlock()
+	w := request(s, "DELETE", "/api/v1/files/lost.txt", nil, map[string]string{"If-Match": `"` + version + `"`})
+	if w.Code != 200 {
+		t.Fatalf("delete of a vanished file failed: %d %s", w.Code, w.Body.String())
+	}
+	s.mu.Lock()
+	st := s.meta.Files["lost.txt"]
+	s.mu.Unlock()
+	if !st.Deleted {
+		t.Fatalf("vanished row is still live: %#v", st)
+	}
+}
+
+// Uploading over a live row whose bytes vanished must work, not answer 500 forever. The content is
+// genuinely gone, so there is nothing to archive and the new bytes win.
+func TestUploadingOverARowWhoseBytesAreGoneSucceeds(t *testing.T) {
+	s, data, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/ghost.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Files["ghost.txt"].Version
+	if err := os.Remove(filepath.Join(data, "ghost.txt")); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	delete(s.meta.Versions, "ghost.txt")
+	s.mu.Unlock()
+	w := request(s, "PUT", "/api/v1/files/ghost.txt", strings.NewReader("two"), map[string]string{"If-Match": `"` + version + `"`})
+	if w.Code != 200 {
+		t.Fatalf("upload over a vanished file failed: %d %s", w.Code, w.Body.String())
+	}
+	body, err := os.ReadFile(filepath.Join(data, "ghost.txt"))
+	if err != nil || string(body) != "two" {
+		t.Fatalf("new bytes were not stored: %q %v", body, err)
+	}
+}
+
+// A folder whose directory is already missing must still be deletable, both its own row and the
+// child rows the state still carries. Returning 404 left a live folder nobody could remove.
+func TestDeletingAFolderWhoseDirectoryIsGoneRetiresItsRows(t *testing.T) {
+	s, data, _ := testServer(t)
+	request(s, "PUT", "/api/v1/files/pack/a.txt", strings.NewReader("one"), map[string]string{"If-None-Match": "*"})
+	version := s.meta.Directories["pack"].Version
+	// Levels the walk cannot reach, plus a child row the disk no longer has.
+	if err := os.MkdirAll(filepath.Join(data, "pack/deep"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s.mu.Lock()
+	s.meta.Directories["pack/deep"] = directoryState{Version: "901"}
+	s.meta.Files["pack/gone.txt"] = fileState{Version: "902", Hash: "deadbeef", Size: 4}
+	s.mu.Unlock()
+	if err := os.RemoveAll(filepath.Join(data, "pack")); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("DELETE", "/api/v1/folders?path=pack", nil)
+	req.Header.Set("If-Match", `"`+version+`"`)
+	s.v1Folder(w, req)
+	if w.Code != 200 {
+		t.Fatalf("folder delete with a missing directory failed: %d %s", w.Code, w.Body.String())
+	}
+	s.mu.Lock()
+	folder, file, deep := s.meta.Directories["pack"], s.meta.Files["pack/a.txt"], s.meta.Directories["pack/deep"]
+	gone := s.meta.Files["pack/gone.txt"]
+	s.mu.Unlock()
+	if !folder.Deleted || !file.Deleted || !deep.Deleted || !gone.Deleted {
+		t.Fatalf("rows under a deleted folder left live: %#v %#v %#v %#v", folder, file, deep, gone)
 	}
 }

@@ -1797,8 +1797,9 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 		s.meta.NextID++
 		id := strconv.FormatInt(s.meta.NextID, 10)
 		s.meta.Changes = append(s.meta.Changes, change{ID: id, Path: to, From: from, Action: "rename", Version: old.Version, Hash: old.Hash, Timestamp: time.Now().UTC()})
-		// The response version is the move id, not the file's own version: the client filters on
-		// `id > cursor`, and a delete right after the move is checked against what we hand back.
+		// The response version is the file's own version, which the move did not change. Returning the
+		// move id made the client record a version the manifest never reports, so its next delete or
+		// edit answered 412 ("current version 1, If-Match 3") and was only repaired by a later cycle.
 		if e := s.saveMetaUnlocked(); e != nil {
 			errorJSON(w, 500, "storage_error", "cannot persist rename")
 			return
@@ -1810,7 +1811,7 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			delete(s.meta.Versions, from)
 			s.meta.Versions[to] = versions
 		}
-		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": id, "version": id, "hash": old.Hash})
+		writeJSON(w, 200, map[string]any{"from": from, "to": to, "from_version": old.Version, "version": old.Version, "hash": old.Hash})
 		return
 	}
 	// Only a live folder is a collision. A tombstone at the destination meant the folder is back:
@@ -2031,6 +2032,7 @@ func (s *server) deleteTreeUnlocked(root, physical string) error {
 	}
 	var files []target
 	var dirs []string
+	walked := map[string]bool{}
 	err := filepath.Walk(physical, func(p string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -2058,17 +2060,41 @@ func (s *server) deleteTreeUnlocked(root, physical string) error {
 			s.meta.NextID++
 			st = fileState{Version: strconv.FormatInt(s.meta.NextID, 10), Hash: hash, Size: info.Size(), ModifiedAt: info.ModTime().UTC()}
 		}
+		walked[path] = true
 		files = append(files, target{path: path, physical: p, state: st})
 		return nil
 	})
-	if err != nil {
+	// A folder whose directory is already gone (removed outside NoDrive, or an earlier attempt that
+	// got halfway) must still be deletable. Walking it reported 404 and left a live folder row that
+	// answered 404 to every later delete, so a folder could never be removed again.
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
+	}
+	// The state can know about children the disk does not: a row whose bytes vanished still has to
+	// be retired with the folder, or it stays live under a deleted parent and can never be deleted.
+	// Their content is archived from version history when any is left, which is why these go through
+	// the same archive step.
+	extra := make([]string, 0)
+	for path, st := range s.meta.Files {
+		if !st.Deleted && subtreeOf(path, root) && !walked[path] {
+			extra = append(extra, path)
+		}
+	}
+	sort.Strings(extra)
+	for _, path := range extra {
+		files = append(files, target{path: path, state: s.meta.Files[path]})
+	}
+	for path, dir := range s.meta.Directories {
+		if !dir.Deleted && path != root && subtreeOf(path, root) && !contains(dirs, path) {
+			dirs = append(dirs, path)
+		}
 	}
 	nextID := s.meta.NextID
 	added := map[string]int{}
 	for _, f := range files {
 		before := len(s.meta.Versions[f.path])
-		if err = s.archiveUnlocked(f.path, f.physical, f.state); err != nil {
+		// A child whose bytes are gone everywhere has nothing to archive; it is still retired below.
+		if err = s.archiveUnlocked(f.path, f.physical, f.state); err != nil && !errors.Is(err, errNothingToArchive) {
 			for path, count := range added {
 				s.meta.Versions[path] = s.meta.Versions[path][:count]
 				if len(s.meta.Versions[path]) == 0 {
@@ -2083,7 +2109,7 @@ func (s *server) deleteTreeUnlocked(root, physical string) error {
 			added[f.path] = before
 		}
 	}
-	if err = os.RemoveAll(physical); err != nil {
+	if err = os.RemoveAll(physical); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("remove %s: %v", root, err)
 	}
 	now := time.Now().UTC()
@@ -2147,7 +2173,10 @@ func (s *server) commitV1Put(path, destination, temporary, hash string, size int
 	}
 
 	if exists && !current.Deleted {
-		if err := s.archiveUnlocked(path, destination, current); err != nil {
+		// A row whose bytes and version blobs are all gone has nothing to keep. This is not a data
+		// loss: it means the content vanished outside NoDrive, and refusing the upload left the
+		// row unreadable forever (GET 404, DELETE 404, PUT 500).
+		if err := s.archiveUnlocked(path, destination, current); err != nil && !errors.Is(err, errNothingToArchive) {
 			return fileState{}, nil, err
 		}
 		if err := os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -2177,10 +2206,12 @@ func (s *server) commitV1Delete(path, destination, ifMatch string) (fileState, *
 	}
 	// A failed archive leaves the row live on purpose: a retried delete would otherwise mark the
 	// file deleted with no content kept anywhere, and the file would quietly cease to exist.
-	if err := s.archiveUnlocked(path, destination, current); err != nil {
+	// Nothing-to-archive is the one exception: those bytes are already gone everywhere, so the row
+	// is retired instead of staying live-but-unreadable forever.
+	if err := s.archiveUnlocked(path, destination, current); err != nil && !errors.Is(err, errNothingToArchive) {
 		return fileState{}, nil, err
 	}
-	if err := os.Remove(destination); err != nil {
+	if err := os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fileState{}, nil, err
 	}
 	st, previous, err := s.mutateUnlocked(path, "delete", "", 0)
@@ -2555,7 +2586,7 @@ func (s *server) commitLegacyPut(path, destination, temporary, hash string, size
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if current, ok := s.meta.Files[path]; ok && !current.Deleted {
-		if err := s.archiveUnlocked(path, destination, current); err != nil {
+		if err := s.archiveUnlocked(path, destination, current); err != nil && !errors.Is(err, errNothingToArchive) {
 			return fileState{}, nil, err
 		}
 		if err := os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -2568,6 +2599,11 @@ func (s *server) commitLegacyPut(path, destination, temporary, hash string, size
 	s.reviveAncestorsUnlocked(path)
 	return s.mutateUnlocked(path, "upload", hash, size)
 }
+
+// errNothingToArchive means the bytes are already gone and no version blob holds them, so the row
+// describes a file that exists nowhere. Retiring that row destroys nothing, and refusing the
+// operation instead leaves a live entry that answers 404 to every GET and can never be deleted.
+var errNothingToArchive = errors.New("no content to archive")
 
 func (s *server) archiveUnlocked(path, source string, st fileState) error {
 	if st.Deleted {
@@ -2592,6 +2628,9 @@ func (s *server) archiveUnlocked(path, source string, st fileState) error {
 		}
 		in, err := os.Open(source)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return errNothingToArchive
+			}
 			return err
 		}
 		defer in.Close()
@@ -2677,10 +2716,10 @@ func (s *server) restoreVersionUnlocked(path, version string) (fileState, error)
 		return fileState{}, err
 	}
 	if current, ok := s.meta.Files[path]; ok && !current.Deleted {
-		if err = s.archiveUnlocked(path, destination, current); err != nil {
+		if err = s.archiveUnlocked(path, destination, current); err != nil && !errors.Is(err, errNothingToArchive) {
 			return fileState{}, err
 		}
-		if err = os.Remove(destination); err != nil {
+		if err = os.Remove(destination); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return fileState{}, err
 		}
 	}
@@ -2799,7 +2838,7 @@ func (s *server) batchDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range items {
 		items[i].prevVersions = append([]versionEntry(nil), s.meta.Versions[items[i].path]...)
-		if err = s.archiveUnlocked(items[i].path, items[i].backup, items[i].state); err != nil {
+		if err = s.archiveUnlocked(items[i].path, items[i].backup, items[i].state); err != nil && !errors.Is(err, errNothingToArchive) {
 			rollback(i)
 			errorJSON(w, 500, "delete_failed", "batch delete failed")
 			return
@@ -2868,6 +2907,16 @@ type recycleEntry struct {
 // subtreeOf reports whether path is root itself or nested below it.
 func subtreeOf(path, root string) bool {
 	return path == root || strings.HasPrefix(path, root+"/")
+}
+
+// contains reports whether list already holds value.
+func contains(list []string, value string) bool {
+	for _, item := range list {
+		if item == value {
+			return true
+		}
+	}
+	return false
 }
 
 // purgeExpiredTrashUnlocked permanently drops recycle-bin entries older than the retention

@@ -2175,6 +2175,26 @@ fn incremental_reconcile(
                     let old = safe(root, &ch.from)?;
                     let new = safe(root, &ch.path)?;
                     if old.exists() && old != new {
+                        // A rename takes over the destination name. If this device already holds
+                        // different bytes there, the rename would overwrite them without a word.
+                        // Preserve them as a conflict copy first; identical content needs no copy.
+                        if !ch.is_directory
+                            && new.is_file()
+                            && !local_matches_hash(root, &ch.path, &ch.hash)
+                            && !conflict(root, &ch.path, shared, app)?
+                        {
+                            // The destination is open: moving the source over it would erase the
+                            // open file. Leave both names alone and retry next cycle.
+                            push(
+                                shared,
+                                app,
+                                "Warning",
+                                "Moved",
+                                &ch.path,
+                                "Move held back: destination file is open",
+                            );
+                            continue;
+                        }
                         match fs::rename(&old, &new) {
                             Ok(()) => push(
                                 shared,
@@ -2398,6 +2418,27 @@ fn incremental_reconcile(
         state.baseline.remove(&key);
         save_state(settings, &state)?;
     }
+    // Empty folders exist only as directory rows, so skipping this left a folder the user created
+    // visible on one PC and missing everywhere else until the next full reconcile (up to 30 min).
+    // The remote side of the comparison comes from the state this pass already reconciled.
+    let remote_dirs: BTreeMap<String, (String, String, bool)> = scan
+        .dirs
+        .iter()
+        .filter_map(|(key, path)| {
+            state
+                .directories
+                .get(key)
+                .map(|version| (key.clone(), (path.clone(), version.clone(), false)))
+        })
+        .collect();
+    let mut local_dirs = BTreeMap::new();
+    for (key, path) in &scan.dirs {
+        local_dirs.insert(key.clone(), path.clone());
+    }
+    sync_directories(
+        client, auth, settings, root, &local_dirs, &remote_dirs, &mut state, shared, app,
+        &mut deletes, &scan,
+    )?;
     state.cursor = changes_resp.change_id.clone();
     state.checkpoint = Some(Checkpoint {
         at: Local::now().to_rfc3339(),
