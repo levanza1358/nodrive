@@ -59,9 +59,44 @@ client_pull() {
                     mkdir -p "$dir/$(dirname "$path")"
                     code=$(auth -o "$dir/.download" -w '%{http_code}' -H "If-Match: \"$version\"" \
                         "$BASE/api/v1/files/$(enc "$path")")
+                    if [ "$code" = "412" ] || [ "$code" = "404" ]; then
+                        # A replayed row: the path moved on since it was written. Fetch the current
+                        # version, which is what the desktop client's manifest gives it.
+                        version=$(auth "$BASE/api/v1/manifest" | jq -r --arg p "$path" '.files[$p].version // empty')
+                        code=$(auth -o "$dir/.download" -w '%{http_code}' -H "If-Match: \"$version\"" \
+                            "$BASE/api/v1/files/$(enc "$path")")
+                    fi
                     [ "$code" = "200" ] || fail "download $path -> $code: $(cat "$dir/.download")"
                     mv "$dir/.download" "$dir/$path"
                     set_baseline "$dir" "$path" "$(sha256sum "$dir/$path" | cut -d' ' -f1)"
+                fi ;;
+            rename)
+                from=$(jq -r --arg id "$id" '.changes[] | select(.change_id==$id) | .from // ""' "$WORK/changes.json")
+                if [ "$isdir" = "true" ]; then
+                    if [ -n "$from" ] && [ -d "$dir/$from" ]; then
+                        mkdir -p "$(dirname "$dir/$path")"
+                        mv "$dir/$from" "$dir/$path"
+                    else
+                        mkdir -p "$dir/$path"
+                    fi
+                    # Children move individually, so the old name can be left empty behind them.
+                    [ -n "$from" ] && rmdir "$dir/$from" 2>/dev/null || true
+                else
+                    if [ -n "$from" ] && [ -f "$dir/$from" ]; then
+                        mkdir -p "$(dirname "$dir/$path")"
+                        mv "$dir/$from" "$dir/$path"
+                        old_hash=$(baseline_hash "$dir" "$from")
+                        grep -v "^$from " "$dir.baseline" >"$dir.baseline.tmp" 2>/dev/null || true
+                        mv "$dir.baseline.tmp" "$dir.baseline"
+                        [ -n "$old_hash" ] && set_baseline "$dir" "$path" "$old_hash"
+                    elif [ ! -f "$dir/$path" ]; then
+                        # The device never had the source: fetch the bytes the move row names.
+                        mkdir -p "$(dirname "$dir/$path")"
+                        code=$(auth -o "$dir/$path" -w '%{http_code}' -H "If-Match: \"$version\"" \
+                            "$BASE/api/v1/files/$(enc "$path")")
+                        [ "$code" = "200" ] || fail "download moved $path -> $code"
+                        set_baseline "$dir" "$path" "$(sha256sum "$dir/$path" | cut -d' ' -f1)"
+                    fi
                 fi ;;
             delete)
                 if [ "$isdir" = "true" ]; then
@@ -180,5 +215,35 @@ client_pull "$A"
 [ "$(cat "$A/report (conflict copy) (conflict copy).txt")" = "edit from A" ] ||
     fail "A lost its own edit"
 echo "OK: simultaneous edits preserve both sides"
+
+# A move made in the web UI is one rename row. The file must end up under the new name on a device
+# that already had it, and no delete row for the old name may reach the other device: that row used
+# to remove the copy before the move arrived, leaving the file missing until a full reconcile.
+printf 'movable' >"$A/move-me.txt"
+client_push "$A"
+client_pull "$B"
+[ -f "$B/move-me.txt" ] || fail "B did not receive move-me.txt"
+ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["move-me.txt"].version')
+curl -sf -o /dev/null -H "Authorization: Bearer $TOKEN" -X POST     -d "{\"from\":\"move-me.txt\",\"to\":\"docs/move-me.txt\",\"version\":\"$ver\"}"     "$BASE/api/v1/rename" || fail "file move was refused"
+auth "$BASE/api/v1/changes?after=0" | jq -e '[.changes[] | select(.path=="move-me.txt" and .action=="delete")] | length == 0' \
+    >/dev/null || fail "the move published a delete change for its own source"
+client_pull "$B"
+[ -f "$B/docs/move-me.txt" ] || fail "B lost the moved file"
+[ -e "$B/move-me.txt" ] && fail "B kept the old name after the move"
+echo "OK: a server-side file move reaches a second device"
+
+# The same for a folder move: every child arrives as a rename, the source folder must disappear,
+# and a device that already held the tree must still hold it under the new name.
+mkdir -p "$A/box"
+printf 'inside' >"$A/box/inside.txt"
+client_push "$A"
+client_pull "$B"
+[ -f "$B/box/inside.txt" ] || fail "B did not receive box/inside.txt"
+ver=$(auth "$BASE/api/v1/folders?path=" >/dev/null 2>&1; auth "$BASE/api/v1/manifest" | jq -r '.directories["box"].version')
+curl -sf -o /dev/null -H "Authorization: Bearer $TOKEN" -X POST     -d "{\"from\":\"box\",\"to\":\"crate\",\"version\":\"$ver\"}"     "$BASE/api/v1/rename" || fail "folder move was refused"
+client_pull "$B"
+[ -f "$B/crate/inside.txt" ] || fail "B lost the files of the moved folder"
+[ -e "$B/box" ] && fail "B kept the old folder after the move"
+echo "OK: a server-side folder move reaches a second device"
 
 echo "VERIFY_OK"

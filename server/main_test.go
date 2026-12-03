@@ -1677,8 +1677,15 @@ func TestFileMoveIsOneRenameChange(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatalf("move failed: %d %s", w.Code, w.Body.String())
 	}
-	if st := s.meta.Files["Folder/a.txt"]; st.Version != s.meta.Files["a.txt"].Version {
+	if st := s.meta.Files["Folder/a.txt"]; st.Version != version {
 		t.Fatalf("the move rewrote the file version: %#v", st)
+	}
+	// The source keeps only a tombstone. It must not publish a delete row: another device applying
+	// that row first would remove its copy, and the move row would then have nothing to move.
+	for _, c := range s.meta.Changes[before:] {
+		if c.Path == "a.txt" {
+			t.Fatalf("the move published a change for its own source: %#v", c)
+		}
 	}
 	// Echoing the source version back would make the client store a stale version and every later
 	// delete would fail its precondition; the move must hand back its own id.
@@ -2008,12 +2015,18 @@ func TestFolderRenamePublishesChildRows(t *testing.T) {
 			t.Fatalf("missing rename row %q from %q: %v", path, from, seen)
 		}
 	}
-	// The moved-from folder is not announced as a deletion: the children already moved, and a
-	// second device would see a folder delete and could empty the local folder it just moved into.
-	for _, c := range resp.Changes {
-		if c.Action == "delete" && (c.Path == "box" || strings.HasPrefix(c.Path, "box/")) {
+	// The emptied source folder is announced last, after every child has moved out of it: a delete
+	// row for a folder still holding children would let a second device empty it.
+	var sourceDelete int
+	for i, c := range resp.Changes {
+		if c.Action == "delete" && c.Path == "box" {
+			sourceDelete = i
+		} else if c.Action == "delete" && strings.HasPrefix(c.Path, "box/") {
 			t.Fatalf("a folder move must not publish a delete for %q", c.Path)
 		}
+	}
+	if sourceDelete != len(resp.Changes)-1 {
+		t.Fatalf("the source folder delete must come after its children: %#v", resp.Changes)
 	}
 	// The destination folder has exactly one mkdir row; a rename row onto itself would ask the
 	// client to move a source that no longer exists.

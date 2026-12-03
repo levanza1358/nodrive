@@ -695,10 +695,18 @@ fn upload_version<'a>(row: Option<&'a ChangeEntry>, b: Option<&'a Baseline>) -> 
     }
 }
 
-fn deleted_on_server(changes: &[ChangeEntry], key: &str) -> bool {
+// newest_change is the row that describes the server's current state for one path. A batch can carry
+// several rows for the same path (deleted then re-created, or an upload a later delete replaced), and
+// reading the first one left the upload pass believing a live path was deleted and skipping the edit.
+fn newest_change<'a>(changes: &'a [ChangeEntry], key: &str) -> Option<&'a ChangeEntry> {
     changes
         .iter()
-        .any(|c| c.path.to_lowercase() == key && c.action == "delete")
+        .rev()
+        .find(|c| c.path.to_lowercase() == key)
+}
+
+fn deleted_on_server(changes: &[ChangeEntry], key: &str) -> bool {
+    newest_change(changes, key).is_some_and(|c| c.action == "delete")
 }
 
 // A baseline with a version but no hash is a server-side tombstone recorded during a full
@@ -1742,9 +1750,6 @@ fn full_reconcile(
         .map(|x| (x.clone(), ()))
         .collect();
     let mut deletes = deletes_for(&scan, shared, app);
-    // A cycle that downloaded from the server is still converging; a deletion planned in the same
-    // pass can act on a listing that arrived mid-transfer.
-    let mut downloads = 0usize;
     // Local renames go to the server as one move. Doing this before the per-path loop keeps a
     // single user action from being reported as an upload plus a deletion.
     let mut renames = planned_renames(settings, root, &state, local);
@@ -1778,7 +1783,6 @@ fn full_reconcile(
         .chain(keys.keys())
         .collect();
     let mut handled: HashMap<&String, ()> = HashMap::new();
-    let mut uploads = 0usize;
     for key in ordered {
         if !handled.insert(key, ()).is_none() || settled.contains_key(key) {
             continue;
@@ -1830,20 +1834,17 @@ fn full_reconcile(
         match (b, l, r, lc, rc) {
             (None, Some((p, h)), None, _, _) => {
                 upload(client, auth, settings, root, &p, &h, None, &mut state, key, shared, app, &limiter)?;
-                uploads += 1;
             }
             (None, Some((p, h)), Some((_, r)), _, _) if r.deleted => {
                 upload(
                     client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
                     shared, app, &limiter,
                 )?;
-                uploads += 1;
             }
             (None, None, Some((p, r)), _, _) if !r.deleted => {
                 download(
                     client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
                 )?;
-                downloads += 1;
             }
             (None, Some((_p, h)), Some((rp, r)), _, _)
                 if !r.deleted && h.eq_ignore_ascii_case(&r.hash) =>
@@ -1882,11 +1883,10 @@ fn full_reconcile(
                 }
             },
             (Some(_), None, Some((p, r)), true, false) if !r.deleted => {
-                // The moved-to path may arrive after the old one, so a deletion waits until nothing
-                // uploads this cycle; otherwise it would undo the move it belongs to.
-                if uploads > 0 || downloads > 0 {
-                    continue;
-                }
+                // take_deletion already holds back a path whose bytes reappeared in the same folder:
+                // that is a move, and deleting the old name would drop the only server copy. Any
+                // other path is a real deletion, and waiting for a quiet cycle meant a device that
+                // writes often never got one.
                 if take_deletion(&mut deletes, &scan, key, shared, app, &p) {
                     delete_remote(client, auth, settings, &p, &r, &mut state, key, shared, app)?;
                 }
@@ -2207,6 +2207,9 @@ fn incremental_reconcile(
                     let old_key = ch.from.to_lowercase();
                     if !ch.from.is_empty() && old_key != key {
                         state.directories.remove(&old_key);
+                        // The folder was carried to its new name; the old one is empty now and would
+                        // otherwise sit in the sync folder until a full reconcile noticed it.
+                        remove_dir_if_empty(&safe(root, &ch.from)?);
                     }
                     state.directories.insert(key, ch.version.clone());
                 } else {
@@ -2221,10 +2224,28 @@ fn incremental_reconcile(
                     if let Some(mut b) = state.baseline.remove(&old_key) {
                         b.version = ch.version.clone();
                         b.path = ch.path.clone();
-                        state.baseline.insert(key, b);
+                        state.baseline.insert(key.clone(), b);
                     } else if let Some(b) = state.baseline.get_mut(&key) {
                         b.version = ch.version.clone();
                         b.path = ch.path.clone();
+                    }
+                    // Nothing was here to move: this device never had the source (it was created
+                    // elsewhere, or is catching up after being offline). Without this the file only
+                    // appeared at the next full reconcile, which is up to half an hour of a missing
+                    // file with no explanation. Fetch the bytes the move row already names.
+                    let landed = safe(root, &ch.path)?;
+                    if !landed.exists() && !ch.hash.is_empty() {
+                        let remote = Remote {
+                            version: ch.version.clone(),
+                            hash: ch.hash.clone(),
+                            size: -1,
+                            deleted: false,
+                            is_directory: false,
+                        };
+                        download(
+                            client, auth, settings, root, &ch.path, &remote, &mut state, &key,
+                            shared, app, &limiter,
+                        )?;
                     }
                 }
             }
@@ -2257,7 +2278,7 @@ fn incremental_reconcile(
             continue;
         }
         let b = state.baseline.get(key);
-        let r_opt = changes_resp.changes.iter().find(|c| c.path.to_lowercase() == *key);
+        let r_opt = newest_change(&changes_resp.changes, key);
         let r_deleted = r_opt.map(|c| c.action == "delete").unwrap_or(false);
         let upload_needed = match b {
             Some(b) => !h.eq_ignore_ascii_case(&b.hash),
@@ -2430,6 +2451,21 @@ fn sync_directories(
             if !take_deletion(deletes, scan, key, shared, app, path) {
                 continue;
             }
+            // The server empties a folder when it deletes it. Files below it may still be tracked
+            // here (their own delete was deferred, refused, or the file is open), and removing the
+            // folder first would throw those server copies away with the folder. Wait for the
+            // children to be settled in a later cycle.
+            if folder_holds_tracked_files(state, key) {
+                push(
+                    shared,
+                    app,
+                    "Warning",
+                    "Delete",
+                    path,
+                    "Folder delete deferred: it still holds files that have not been deleted yet",
+                );
+                continue;
+            }
             let removed = delete_remote_folder(c, auth, settings, path, version)?;
             state.directories.remove(key);
             if removed {
@@ -2477,6 +2513,17 @@ fn sync_directories(
             continue;
         }
         if let Some(version) = state.directories.get(key) {
+            if folder_holds_tracked_files(state, key) {
+                push(
+                    shared,
+                    app,
+                    "Warning",
+                    "Delete",
+                    path,
+                    "Folder delete deferred: it still holds files that have not been deleted yet",
+                );
+                continue;
+            }
             let removed = delete_remote_folder(c, auth, settings, path, version)?;
             state.directories.remove(key);
             if removed {
@@ -2510,6 +2557,14 @@ fn sync_directories(
 // folder trashed on the server never takes local files with it. Reports whether it was removed.
 fn remove_dir_if_empty(path: &Path) -> bool {
     path.is_dir() && fs::remove_dir(path).is_ok()
+}
+
+// folder_holds_tracked_files reports whether any file below this folder is still tracked. The server
+// empties a folder when it deletes it, so removing the folder while a child still has a server copy
+// that this cycle simply has not deleted yet would destroy it.
+fn folder_holds_tracked_files(state: &SyncState, folder: &str) -> bool {
+    let prefix = format!("{}/", folder.to_lowercase());
+    state.baseline.keys().any(|k| k.starts_with(&prefix))
 }
 
 // holds_unsynced reports whether the local folder still holds a file the server does not have
@@ -4641,6 +4696,56 @@ mod tests {
         fs::write(root.join("box/synced.txt"), b"a").unwrap();
         assert_eq!(holds_unsynced(&root, "box", &state).unwrap(), None);
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_remote_folder_delete_waits_for_the_files_below_it() {
+        let mut state = SyncState::default();
+        assert!(!folder_holds_tracked_files(&state, "box"));
+        state.baseline.insert(
+            "box/sub/a.txt".into(),
+            Baseline { hash: "h".into(), version: "1".into(), path: "box/sub/a.txt".into() },
+        );
+        // The server empties a deleted folder, so a child that still has a server copy must be
+        // deleted first; otherwise the folder delete destroys content the client was keeping.
+        assert!(folder_holds_tracked_files(&state, "box"));
+        assert!(folder_holds_tracked_files(&state, "BOX/SUB"));
+        assert!(!folder_holds_tracked_files(&state, "box2"));
+        state.baseline.clear();
+        state.baseline.insert(
+            "other/a.txt".into(),
+            Baseline { hash: "h".into(), version: "1".into(), path: "other/a.txt".into() },
+        );
+        assert!(!folder_holds_tracked_files(&state, "box"));
+    }
+
+    #[test]
+    fn the_newest_row_for_a_path_describes_the_server() {
+        let changes = vec![
+            ChangeEntry {
+                change_id: "1".into(),
+                path: "a.txt".into(),
+                from: String::new(),
+                action: "delete".into(),
+                version: "1".into(),
+                hash: String::new(),
+                is_directory: false,
+            },
+            ChangeEntry {
+                change_id: "2".into(),
+                path: "A.TXT".into(),
+                from: String::new(),
+                action: "upload".into(),
+                version: "2".into(),
+                hash: "h".into(),
+                is_directory: false,
+            },
+        ];
+        let newest = newest_change(&changes, "a.txt").expect("a row for the path");
+        // Reading the first row instead left the upload pass skipping the edit as deleted.
+        assert_eq!(newest.action, "upload");
+        assert_eq!(newest.version, "2");
+        assert!(newest_change(&changes, "missing.txt").is_none());
     }
 
     #[test]

@@ -1786,14 +1786,13 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 			errorJSON(w, 500, "rename_failed", "cannot rename file")
 			return
 		}
-		// mutateUnlocked would append a delete plus an upload row, which a client applies as a
-		// download and a local delete. One move row says exactly what happened. The id is fresh
-		// because a client filters on `id > cursor`; the file keeps its own version, as its bytes
-		// did not change.
-		s.meta.Files[from] = fileState{Version: old.Version, Hash: old.Hash, Size: old.Size, Deleted: true, ModifiedAt: time.Now().UTC()}
+		// One move row says exactly what happened. A delete row for the source would reach another
+		// device first and remove the file there, leaving the move row with nothing to move: the file
+		// stayed gone until a full reconcile pulled it back. The source keeps its tombstone state (so
+		// the name is free and re-creatable) but publishes no change of its own.
 		s.meta.NextID++
-		delVer := strconv.FormatInt(s.meta.NextID, 10)
-		s.meta.Changes = append(s.meta.Changes, change{ID: delVer, Path: from, Action: "delete", Version: delVer, IsDirectory: false, Timestamp: time.Now().UTC()})
+		tombstone := strconv.FormatInt(s.meta.NextID, 10)
+		s.meta.Files[from] = fileState{Version: tombstone, Hash: old.Hash, Size: old.Size, Deleted: true, ModifiedAt: time.Now().UTC()}
 		s.meta.Files[to] = old
 		s.meta.NextID++
 		id := strconv.FormatInt(s.meta.NextID, 10)
@@ -1858,11 +1857,10 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 	// The version history moves with the bytes, or every archived blob strands under a path that
 	// no longer exists.
 	rekey(s.meta.Versions, from, to)
-	// The source keeps no deletion row: every child already arrives as a rename, and an extra
-	// folder delete would let a second device empty or remove a local folder that the move had
-	// already carried to the destination. Only the destination is announced, as one move.
+	// Only the destination is announced as a move; the emptied source is announced last, after its
+	// children have moved out, so a second device never sees a folder delete while they are still in
+	// it. Its tombstone is written once, at the end, with the change row that belongs to it.
 	now := time.Now().UTC()
-	s.meta.Directories[from] = directoryState{Version: strconv.FormatInt(s.meta.NextID, 10), Deleted: true, ModifiedAt: now}
 
 	s.meta.NextID++
 	createVer := strconv.FormatInt(s.meta.NextID, 10)
@@ -1880,10 +1878,12 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 	subdirs := make([]string, 0, len(s.meta.Directories))
 	for path := range s.meta.Directories {
 		// `to` itself already has its own mkdir row above; a second row would ask the client to move
-		// a source that no longer exists.
-		if path != to && strings.HasPrefix(path, prefixTo) {
-			subdirs = append(subdirs, path)
+		// a source that no longer exists. A tombstone under the destination was already deleted, so
+		// there is nothing to move: a row for it only makes every client report a stale rename.
+		if path == to || s.meta.Directories[path].Deleted || !strings.HasPrefix(path, prefixTo) {
+			continue
 		}
+		subdirs = append(subdirs, path)
 	}
 	sort.Strings(subdirs)
 	for _, path := range subdirs {
@@ -1895,9 +1895,11 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 	}
 	childFiles := make([]string, 0, len(s.meta.Files))
 	for path := range s.meta.Files {
-		if strings.HasPrefix(path, prefixTo) {
-			childFiles = append(childFiles, path)
+		// Same rule as the subdirectories: a row is only a move when the child is still live.
+		if s.meta.Files[path].Deleted || !strings.HasPrefix(path, prefixTo) {
+			continue
 		}
+		childFiles = append(childFiles, path)
 	}
 	sort.Strings(childFiles)
 	for _, path := range childFiles {
@@ -1907,6 +1909,14 @@ func (s *server) v1Rename(w http.ResponseWriter, r *http.Request) {
 		fromPath := from + "/" + strings.TrimPrefix(path, prefixTo)
 		s.meta.Changes = append(s.meta.Changes, change{ID: id, Path: path, From: fromPath, Action: "rename", Version: st.Version, Hash: st.Hash, Timestamp: now})
 	}
+	// The emptied source folder is announced last, after every child has moved out of it. Announcing
+	// it first made a second device treat the move as a folder delete while the children were still
+	// inside; announcing it not at all left the old folder on every device until a full reconcile.
+	// By the time this row is applied the folder is empty, so the client removes exactly that.
+	s.meta.NextID++
+	sourceTombstone := strconv.FormatInt(s.meta.NextID, 10)
+	s.meta.Directories[from] = directoryState{Version: sourceTombstone, Deleted: true, ModifiedAt: now}
+	s.meta.Changes = append(s.meta.Changes, change{ID: sourceTombstone, Path: from, Action: "delete", Version: sourceTombstone, IsDirectory: true, Timestamp: now})
 
 	if e := s.saveMetaUnlocked(); e != nil {
 		errorJSON(w, 500, "storage_error", "cannot persist rename")
