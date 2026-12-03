@@ -304,7 +304,7 @@ for rel in list(files):
 # Folders are their own rows; leaving them behind litters the server with empty entries that the
 # other device would then create locally on every sync.
 raw = json.loads(api("GET", "/api/v1/manifest")[1])
-for rel in sorted(p for p in (raw.get("directories") or {}) if p.startswith(PREFIX), reverse=True):
+for rel in sorted([p for p in (raw.get("directories") or {}) if p.startswith(PREFIX)], reverse=True):
     row = raw["directories"][rel]
     if row.get("deleted"):
         continue
