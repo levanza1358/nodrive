@@ -286,6 +286,25 @@ fn open_log() -> Result<(), String> {
     open(&sync::log_path().display().to_string())
 }
 
+// open_activity_path opens one activity row: the file with its default app, or the folder itself.
+// The path comes from the UI, so it goes through the same guard the sync engine uses.
+#[tauri::command]
+fn open_activity_path(state: State<'_, AppState>, path: String) -> Result<(), String> {
+    let root = state
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .snapshot
+        .settings
+        .sync_folder
+        .clone();
+    let target = sync::safe(std::path::Path::new(&root), &path)?;
+    if !target.exists() {
+        return Err(format!("Could not find {path} on this PC"));
+    }
+    open(&target.display().to_string())
+}
+
 fn open(path: &str) -> Result<(), String> {
     let opener = if cfg!(windows) {
         "explorer"
@@ -749,7 +768,8 @@ pub fn run() {
             release_history,
             resolve_conflict,
             open_sync_folder,
-            open_log
+            open_log,
+            open_activity_path
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoDrive");

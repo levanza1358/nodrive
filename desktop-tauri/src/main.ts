@@ -303,7 +303,13 @@ function applyDiscardArm() {
 
 const activityMarkup = (items: Activity[], emptyTitle: string, emptyText: string) => {
   if (!items.length) return `<div class="empty-state"><span class="ico">${icon("check")}</span><h3>${emptyTitle}</h3><p>${emptyText}</p></div>`;
-  return items.map((item) => `<article class="activity-item ${item.level.toLowerCase()}${item.active ? " active" : ""}">${item.active ? progressRing(item) : `<span class="activity-icon ${item.category.toLowerCase()}">${categoryIcon(item.category)}</span>`}<div><strong>${escapeHtml(item.path || item.message)}</strong><span>${activityDetail(item)}</span></div><span class="level-dot" title="${escapeHtml(item.level)}"></span></article>`).join("");
+  return items.map((item) => {
+    const body = `${item.active ? progressRing(item) : `<span class="activity-icon ${item.category.toLowerCase()}">${categoryIcon(item.category)}</span>`}<div><strong>${escapeHtml(item.path || item.message)}</strong><span>${activityDetail(item)}</span></div><span class="level-dot" title="${escapeHtml(item.level)}"></span>`;
+    const tone = `activity-item ${item.level.toLowerCase()}${item.active ? " active" : ""}`;
+    // A row that names a path opens that file or folder; a sync-level message is not a target.
+    if (!item.path || item.active) return `<article class="${tone}">${body}</article>`;
+    return `<button type="button" class="${tone}" data-activity-path="${escapeHtml(item.path)}" title="${escapeHtml(item.path)}">${body}</button>`;
+  }).join("");
 };
 
 const escapeHtml = (value: string) => value.replace(/[&<>'"]/g, (character) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "'": "&#39;", '"': "&quot;" })[character] ?? character);
@@ -655,6 +661,10 @@ element("conflictList").addEventListener("click", (event) => {
   if (button && !button.disabled) void resolveConflict(button.dataset.conflict ?? "", button.dataset.action ?? "");
 });
 element("openLogButton").addEventListener("click", () => run(() => invoke("open_log"), "Could not open log"));
+["activityList", "recentActivity"].forEach((id) => element(id).addEventListener("click", (event) => {
+  const row = (event.target as HTMLElement).closest<HTMLElement>("button[data-activity-path]");
+  if (row) void run(() => invoke("open_activity_path", { path: row.dataset.activityPath ?? "" }), "Could not open item");
+}));
 element("dismissAlert").addEventListener("click", hideAlert);
 element("settingsForm").addEventListener("submit", saveSettings);
 element("settingsForm").addEventListener("input", () => setDirty(true));

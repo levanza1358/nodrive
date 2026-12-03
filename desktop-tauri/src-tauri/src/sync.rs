@@ -1265,7 +1265,7 @@ fn save_state(settings: &Settings, state: &SyncState) -> Result<(), String> {
     fs::rename(temp, dir.join("sync-state.json")).map_err(|e| e.to_string())
 }
 
-fn safe(root: &Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn safe(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let rel = rel.replace('\\', "/");
     if rel.is_empty()
         || rel.starts_with('/')

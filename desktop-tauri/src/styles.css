@@ -153,7 +153,9 @@ h2 { margin-bottom: 3px; font-size: 14px; }
 .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 15px 18px 12px; border-bottom: 1px solid var(--border); }
 .activity-list { min-height: 200px; }
 .activity-list.full { min-height: 360px; }
-.activity-item { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 10px 18px; border-bottom: 1px solid var(--border); transition: background-color .16s var(--ease); }
+.activity-item { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 12px; padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--surface); color: var(--text); text-align: left; transition: background-color .16s var(--ease); }
+button.activity-item { width: 100%; border-top: 0; border-right: 0; border-left: 0; cursor: pointer; }
+button.activity-item:active { transform: none; }
 .activity-item:hover { background: var(--surface-soft); }
 .activity-item:last-child { border-bottom: 0; }
 .activity-icon { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; background: color-mix(in srgb, var(--blue) 9%, transparent); color: var(--blue); }
