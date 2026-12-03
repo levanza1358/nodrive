@@ -440,7 +440,7 @@ fn show(app: &AppHandle) {
 
 const TRAY_ID: &str = "nodrive";
 const SUMMARY_WIDTH: f64 = 344.0;
-const SUMMARY_HEIGHT: f64 = 400.0;
+const SUMMARY_HEIGHT: f64 = 448.0;
 
 // The toggle item is kept managed so its label can follow the paused state without rebuilding
 // the menu, which Windows would not let us swap cheaply.

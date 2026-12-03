@@ -70,7 +70,7 @@ const count = (label: string, value: number, tint = "") => {
 
 function render(value: Snapshot) {
   const label = value.status || (value.running ? "Syncing" : "Paused");
-  const rows = [...value.failed.map((item) => row(item, true)), ...value.activity.map((item) => row(item, false))].slice(0, 3);
+  const rows = [...value.failed.map((item) => row(item, true)), ...value.activity.map((item) => row(item, false))].slice(0, 5);
   const empty = `<div class="empty-state"><span>${icon("check")}</span><h3>No transfers yet</h3><p>Uploads and downloads show up here.</p></div>`;
   root!.innerHTML = `
     <div class="summary">
@@ -95,7 +95,7 @@ function render(value: Snapshot) {
         <button id="toggleButton" class="button ${value.running ? "secondary" : "primary"}" type="button">${value.running ? "Pause sync" : "Resume sync"}</button>
       </div>
       <nav class="summary-links" aria-label="Open in">
-        <button class="link-button" id="openClientButton" type="button">${icon("overview")}<span>Open NoDrive</span></button>
+        <button class="link-button" id="openClientButton" type="button">${icon("overview")}<span>Open</span></button>
         <button class="link-button" id="openFolderButton" type="button">${icon("folder")}<span>Open folder</span></button>
         <button class="link-button" id="openWebButton" type="button">${icon("link")}<span>Open web</span></button>
       </nav>
