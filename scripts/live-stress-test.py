@@ -144,6 +144,10 @@ TOKEN = json.loads(raw)["token"]
 os.makedirs(os.path.join(SYNC, PREFIX), exist_ok=True)
 
 print(f"== live stress against {BASE}, prefix {PREFIX}")
+# Everything the client logs from here on belongs to this run; earlier lines are another run's
+# cleanup and would otherwise be reported as findings against this one.
+_log_path = os.path.join(os.environ.get("LOCALAPPDATA", ""), "NoDrive", "nodrive.log")
+log_start = len(open(_log_path, encoding="utf-8", errors="replace").readlines()) if os.path.isfile(_log_path) else 0
 
 # 1. Client -> server: many files, nested folders, an empty folder, a large one.
 sizes = [0, 1, 1024, 65536, 262144, 1024 * 1024, 5 * 1024 * 1024]
@@ -282,18 +286,24 @@ check("the client converges after the load", ok, detail)
 # 7. No error left in the client log, and no temporary files in the sync folder.
 log = os.path.join(os.environ.get("LOCALAPPDATA", ""), "NoDrive", "nodrive.log")
 if os.path.isfile(log):
-    recent = open(log, encoding="utf-8", errors="replace").read().splitlines()[-400:]
-    # Three warnings are the designed answer to a file the client cannot settle this instant: it
-    # changed mid-fetch, or it is open so the next cycle retries. Anything else is a real finding.
+    with open(log, encoding="utf-8", errors="replace") as handle:
+        lines = handle.readlines()
+    # Only lines this run could have written: an earlier run's cleanup is not a finding here.
+    recent = lines[log_start:]
+    # These warnings are the designed answer to a path the client cannot settle this instant: it
+    # changed mid-transfer, it is open, or its baseline version is already gone on the server, so
+    # the next cycle (or the purge) handles it. Anything else is a real finding.
     expected = (
         "Skipped stale download",
         "File changed on the server",
         "Conflict preserved",
         "File is in use and will be retried",
         "Cannot read file, will be retried",
+        "Skipped stale delete",
+        "Skipped missing delete",
     )
     bad = [l for l in recent if " [Error]" in l or (" [Warning]" in l and not any(e in l for e in expected))]
-    check("client log has no unexpected errors during the run", not bad, "\n".join(bad[-4:]))
+    check("client log has no unexpected errors during the run", not bad, "".join(bad[-4:]))
 
 # 8. Cleanup, then confirm the server and client both agree the prefix is gone.
 for base, _, names in os.walk(os.path.join(SYNC, PREFIX), topdown=False):
