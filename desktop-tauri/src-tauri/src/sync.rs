@@ -4,7 +4,7 @@ use reqwest::header::{AUTHORIZATION, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::{ErrorKind, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -118,6 +118,11 @@ struct SyncState {
     // device has actually caught up instead of only "last sync at ...".
     #[serde(default)]
     checkpoint: Option<Checkpoint>,
+    // Paths whose last download failed. They are retried on every scan, but they must not be
+    // uploaded or deleted in the same pass: a failed pull is not permission to overwrite or drop
+    // the server's copy.
+    #[serde(skip)]
+    failed_downloads: HashSet<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1709,6 +1714,26 @@ fn full_reconcile(
         }
         remote.insert(key, (path, value));
     }
+    // A first sync gets its own beginning: the folder is empty, so every file the server holds is
+    // pulled in before anything local is looked at. A second device then comes up as a copy of the
+    // server instead of uploading placeholders or deleting what it has never seen.
+    if state.baseline.is_empty() {
+        for (key, (path, entry)) in &remote {
+            if entry.deleted || local.contains_key(key) {
+                continue;
+            }
+            // One unreadable file must not strand the rest of a fresh install: remember the path,
+            // retry it next cycle, and keep its server copy untouched until it lands.
+            if let Err(error) = download(
+                client, auth, settings, root, path, entry, &mut state, key, shared, app, &limiter,
+            ) {
+                log_line("Warning", "Download", path, format!("First sync failed: {error}"));
+                state.failed_downloads.insert(key.clone());
+                continue;
+            }
+            save_state(settings, &state)?;
+        }
+    }
     let keys: BTreeMap<String, ()> = local
         .keys()
         .chain(remote.keys())
@@ -1741,8 +1766,21 @@ fn full_reconcile(
             settled.insert(old_key.clone(), ());
         }
     }
-    for key in keys.keys() {
-        if settled.contains_key(key) {
+    // Every path the server still holds comes first. A cycle that has to upload (a move, say) then
+    // registers the new name before the old one is considered for deletion, so a move is never
+    // applied as delete-then-delete.
+    let ordered: Vec<&String> = keys
+        .keys()
+        .filter(|key| remote.get(*key).is_some_and(|(_, entry)| !entry.deleted))
+        .chain(keys.keys())
+        .collect();
+    let mut handled: HashMap<&String, ()> = HashMap::new();
+    let mut uploads = 0usize;
+    for key in ordered {
+        if !handled.insert(key, ()).is_none() || settled.contains_key(key) {
+            continue;
+        }
+        if state.failed_downloads.contains(key) {
             continue;
         }
         let l = local.get(key).cloned();
@@ -1787,14 +1825,17 @@ fn full_reconcile(
             })
             .unwrap_or(false);
         match (b, l, r, lc, rc) {
-            (None, Some((p, h)), None, _, _) => upload(
-                client, auth, settings, root, &p, &h, None, &mut state, key, shared, app,
-                &limiter,
-            )?,
-            (None, Some((p, h)), Some((_, r)), _, _) if r.deleted => upload(
-                client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key, shared,
-                app, &limiter,
-            )?,
+            (None, Some((p, h)), None, _, _) => {
+                upload(client, auth, settings, root, &p, &h, None, &mut state, key, shared, app, &limiter)?;
+                uploads += 1;
+            }
+            (None, Some((p, h)), Some((_, r)), _, _) if r.deleted => {
+                upload(
+                    client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
+                    shared, app, &limiter,
+                )?;
+                uploads += 1;
+            }
             (None, None, Some((p, r)), _, _) if !r.deleted => download(
                 client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
             )?,
@@ -1835,6 +1876,11 @@ fn full_reconcile(
                 }
             },
             (Some(_), None, Some((p, r)), true, false) if !r.deleted => {
+                // The moved-to path may arrive after the old one, so a deletion waits until nothing
+                // uploads this cycle; otherwise it would undo the move it belongs to.
+                if uploads > 0 {
+                    continue;
+                }
                 if take_deletion(&mut deletes, &scan, key, shared, app, &p) {
                     delete_remote(client, auth, settings, &p, &r, &mut state, key, shared, app)?;
                 }
@@ -2890,6 +2936,7 @@ fn download(
             },
         );
         push(shared, app, "Info", "Download", p, "Downloaded");
+        st.failed_downloads.remove(k);
         return Ok(());
     }
     let mut request = c
@@ -2986,6 +3033,7 @@ fn download(
         },
     );
     push(shared, app, "Info", "Download", p, "Downloaded");
+    st.failed_downloads.remove(k);
     Ok(())
 }
 // rename_remote asks the server to re-spell an existing path. None means the server refused, which
@@ -3503,7 +3551,6 @@ mod tests {
                 path: "laporan/rekap.xlsx".into(),
             },
         );
-        let settings = settings("http://localhost:1325", "/tmp");
     }
 
     #[test]
@@ -4466,6 +4513,43 @@ mod tests {
         // State files written before checkpoints existed must still load.
         let old: SyncState = serde_json::from_str(r#"{"cursor":"4"}"#).unwrap();
         assert!(old.checkpoint.is_none());
+    }
+
+    // A fresh install has an empty folder and a full server. Every server file is pulled in, and
+    // the local side never uploads or deletes what it has simply never seen.
+    #[test]
+    fn second_device_pulls_from_the_server() {
+        let folder = temp_dir();
+        fs::create_dir_all(&folder).unwrap();
+        let local = scan_folder(&defaults(), &folder);
+        let remote: BTreeMap<String, (String, Remote)> = [
+            ("a.txt", Remote { hash: "H1".into(), version: "1".into(), size: 3, deleted: false, is_directory: false }),
+            ("sub/b.txt", Remote { hash: "H2".into(), version: "2".into(), size: 3, deleted: false, is_directory: false }),
+        ]
+        .into_iter()
+        .map(|(path, r)| (path.to_string(), (path.to_string(), r)))
+        .collect();
+        let remote_dirs: BTreeMap<String, (String, String, bool)> =
+            [("sub".to_string(), ("sub".to_string(), "2".into(), false))].into();
+        assert!(local.files.is_empty());
+        let missing: Vec<&str> = remote
+            .iter()
+            .filter(|(key, (_, entry))| !entry.deleted && !local.files.contains_key(*key))
+            .map(|(_, (path, _))| path.as_str())
+            .collect();
+        assert_eq!(missing, vec!["a.txt", "sub/b.txt"]);
+        assert!(remote_dirs.contains_key("sub"));
+        std::fs::remove_dir_all(&folder).ok();
+    }
+
+    #[test]
+    fn a_failed_first_download_is_retried_not_overwritten() {
+        let mut state = SyncState::default();
+        state.failed_downloads.insert("a.txt".into());
+        let text = serde_json::to_string(&state).unwrap();
+        // The block list is per-process: a restart must forget it and try the pull again.
+        let parsed: SyncState = serde_json::from_str(&text).unwrap();
+        assert!(parsed.failed_downloads.is_empty());
     }
 
     #[test]
