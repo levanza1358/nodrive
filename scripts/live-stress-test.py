@@ -215,6 +215,19 @@ while time.time() < deadline:
 check("the client adopts the committed remote edit", local_now.get(rel) == hashlib.sha256(b"edited on the other pc").hexdigest())
 preserved = [p for p, h in local_now.items() if p.startswith(PREFIX) and h == hashlib.sha256(b"edited on this pc").hexdigest()]
 check("the local edit survives as its own copy", len(preserved) == 1, str(preserved))
+files, _ = manifest()
+# A preserved copy holds the bytes of the file it came from. Announcing it as a move of that file
+# deletes the original name on the server, and every other device then deletes the file locally.
+# It has to arrive as a new file instead, with the original untouched.
+check(
+    "the preserved copy does not consume the file it was copied from",
+    files.get(rel, {}).get("hash") == hashlib.sha256(b"edited on the other pc").hexdigest(),
+    str(files.get(rel)),
+)
+check(
+    "the preserved copy reaches the server as its own file",
+    len([p for p, v in files.items() if p.startswith(PREFIX) and v.get("hash") == hashlib.sha256(b"edited on this pc").hexdigest()]) == 1,
+)
 ok, detail = converge()
 check("the conflict pair converges", ok, detail)
 

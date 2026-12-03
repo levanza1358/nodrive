@@ -3286,6 +3286,14 @@ fn adopt_server_spelling(
     Ok(())
 }
 
+// is_conflict_name reports whether preserve_local wrote this name. Such a copy holds exactly the
+// bytes of the file it was made from, so the content match below would pair it with that file and
+// send the preservation to the server as a move — which tombstones the original name everywhere.
+fn is_conflict_name(path: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    leaf.contains(" (conflict ")
+}
+
 // planned_renames pairs a local rename with the baseline entry it took over. A rename reaches the
 // scan as two independent facts — an untracked file under the new name and a tracked file that
 // disappeared — so without this the cycle reports an upload plus a remote delete for what the user
@@ -3306,8 +3314,10 @@ fn planned_renames(
         by_hash.entry(b.hash.to_lowercase()).or_default().push((old_key, b));
     }
     let mut plan: HashMap<String, (String, Baseline)> = HashMap::new();
-    for (key, (_, hash)) in local {
-        if st.baseline.contains_key(key) {
+    for (key, (p, hash)) in local {
+        // A preserved conflict copy holds the bytes of the file it came from; pairing it with that
+        // file would report the preservation as a move and tombstone the original name.
+        if st.baseline.contains_key(key) || is_conflict_name(p) {
             continue;
         }
         let Some(candidates) = by_hash.get(&hash.to_lowercase()) else {
@@ -3345,7 +3355,7 @@ fn planned_folder_moves(
     }
     let mut plan: HashMap<String, (String, Baseline)> = HashMap::new();
     for (key, (p, hash)) in local {
-        if st.baseline.contains_key(key) {
+        if st.baseline.contains_key(key) || is_conflict_name(p) {
             continue;
         }
         let Some(candidates) = by_hash.get(&hash.to_lowercase()) else {
@@ -4361,6 +4371,31 @@ mod tests {
         // A copy that still exists next to the original is not a rename: both names are real.
         write(&root, "what.pdf", b"same bytes");
         assert!(planned_renames(&settings("http://127.0.0.1:1", ""), &root, &st, &local).is_empty());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_preserved_conflict_copy_is_never_reported_as_a_rename() {
+        // The reported case: this device downloaded a conflict copy another machine had made and
+        // applied it under the preserved name. The copy holds exactly the bytes of the vanished
+        // original, so the content match paired them and the server moved the original onto the
+        // conflict name, tombstoning it. Both planners must leave a preserved name alone.
+        let root = temp_dir();
+        let copy = "10. 28 Oktober 2026 - PBI (conflict DESKTOP-C9E21K9 20261203-155226).pdf";
+        write(&root, copy, b"same bytes");
+        let h = hash(&root.join(copy)).unwrap();
+        let mut st = SyncState::default();
+        st.baseline.insert(
+            "10. 28 Oktober 2026 - PBI.pdf".into(),
+            baseline(&h, "28234", "10. 28 Oktober 2026 - PBI.pdf"),
+        );
+        let mut local = BTreeMap::new();
+        local.insert(copy.to_lowercase(), (copy.to_string(), h.clone()));
+
+        let s = settings("http://127.0.0.1:1", "");
+        assert!(planned_renames(&s, &root, &st, &local).is_empty());
+        assert!(planned_folder_moves(&s, &root, &st, &local).is_empty());
 
         fs::remove_dir_all(root).unwrap();
     }
