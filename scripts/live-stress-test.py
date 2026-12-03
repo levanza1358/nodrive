@@ -283,9 +283,15 @@ check("the client converges after the load", ok, detail)
 log = os.path.join(os.environ.get("LOCALAPPDATA", ""), "NoDrive", "nodrive.log")
 if os.path.isfile(log):
     recent = open(log, encoding="utf-8", errors="replace").read().splitlines()[-400:]
-    # Two warnings are the designed answer to a file that changes while it is being fetched: the
-    # cycle skips that path and the next one settles it. Anything else is a real finding.
-    expected = ("Skipped stale download", "File changed on the server", "Conflict preserved")
+    # Three warnings are the designed answer to a file the client cannot settle this instant: it
+    # changed mid-fetch, or it is open so the next cycle retries. Anything else is a real finding.
+    expected = (
+        "Skipped stale download",
+        "File changed on the server",
+        "Conflict preserved",
+        "File is in use and will be retried",
+        "Cannot read file, will be retried",
+    )
     bad = [l for l in recent if " [Error]" in l or (" [Warning]" in l and not any(e in l for e in expected))]
     check("client log has no unexpected errors during the run", not bad, "\n".join(bad[-4:]))
 
