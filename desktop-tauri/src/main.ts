@@ -612,29 +612,7 @@ element("setupShowPassword").addEventListener("click", () => {
   element("setupShowPassword").innerHTML = icon(input.type === "password" ? "eye" : "eyeOff");
   element("setupShowPassword").setAttribute("aria-label", input.type === "password" ? "Show password" : "Hide password");
 });
-// Deleting on the server is recoverable from the Recycle bin, but it is still a mass deletion the
-// user asked for, so the first click only arms the button.
-let confirmDeleteArmed = false;
-
-function applyConfirmDeleteArm() {
-  const button = element<HTMLButtonElement>("confirmDeleteButton");
-  button.textContent = confirmDeleteArmed ? "Click again to confirm" : "Delete on the server too";
-}
-
-async function confirmEmptyFolder() {
-  if (!confirmDeleteArmed) {
-    confirmDeleteArmed = true;
-    applyConfirmDeleteArm();
-    window.setTimeout(() => { confirmDeleteArmed = false; applyConfirmDeleteArm(); }, 5000);
-    return;
-  }
-  confirmDeleteArmed = false;
-  applyConfirmDeleteArm();
-  await run(async () => { render(await invoke<Snapshot>("confirm_empty_folder")); toast("Server deletions will follow in the next sync"); }, "Could not confirm the empty folder");
-}
-
 element("retryButton").addEventListener("click", retrySync);
-element("confirmDeleteButton").addEventListener("click", confirmEmptyFolder);
 element("activityRetryButton").addEventListener("click", retrySync);
 element("clearActivityButton").addEventListener("click", clearActivity);
 element("resetClientButton").addEventListener("click", resetClient);

@@ -1,5 +1,5 @@
 mod secret;
-mod sync;
+pub mod sync;
 mod update;
 mod watch;
 
@@ -175,28 +175,6 @@ fn retry_sync(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, St
             "Enter the server password first".into()
         });
     }
-    rt.snapshot.running = true;
-    rt.snapshot.status = "Syncing".into();
-    rt.generation += 1;
-    let snapshot = rt.snapshot.clone();
-    let _ = app.emit("state-changed", snapshot.clone());
-    Ok(snapshot)
-}
-
-// confirm_empty_folder records the user's "I emptied this folder on purpose". The next cycle may
-// then mirror those deletions to the server, where each one is kept in the Recycle bin.
-#[tauri::command]
-fn confirm_empty_folder(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, String> {
-    let mut rt = state.0.lock().map_err(|e| e.to_string())?;
-    if !can_run(&rt) {
-        return Err(if rt.snapshot.needs_setup {
-            "Finish setup first".into()
-        } else {
-            "Enter the server password first".into()
-        });
-    }
-    sync::confirm_empty_folder(&rt.snapshot.settings)?;
-    rt.snapshot.delete_blocked.clear();
     rt.snapshot.running = true;
     rt.snapshot.status = "Syncing".into();
     rt.generation += 1;
@@ -774,7 +752,6 @@ pub fn run() {
             toggle_sync,
             open_main,
             retry_sync,
-            confirm_empty_folder,
             clear_activity,
             reset_client,
             build_info,

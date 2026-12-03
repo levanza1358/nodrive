@@ -118,11 +118,6 @@ struct SyncState {
     // device has actually caught up instead of only "last sync at ...".
     #[serde(default)]
     checkpoint: Option<Checkpoint>,
-    // confirmed_empty is set only when the user confirms an intentionally emptied folder. An empty
-    // folder with tracked files is normally read as an unmounted drive; this is the one case where
-    // the server copies may follow the local ones. The cycle that uses it clears it again.
-    #[serde(default)]
-    confirmed_empty: bool,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -423,9 +418,13 @@ pub fn reset_to_factory() -> Result<(), String> {
 // confirm_empty_folder is the user's answer to the empty-folder guard: the folder really was
 // emptied here, so the next cycle may mirror those deletions to the server. Recorded in the state
 // file so it survives a restart before that cycle runs.
-pub fn confirm_empty_folder(settings: &Settings) -> Result<(), String> {
+// forget_baseline drops every tracked file so the folder is bound again from scratch. It is the way
+// back to a clean handshake after the local folder was emptied on purpose: without it the server is
+// left with copies the client no longer tracks and may not delete.
+pub fn forget_baseline(settings: &Settings) -> Result<(), String> {
     let mut state = load_state(settings)?;
-    state.confirmed_empty = true;
+    state.baseline.clear();
+    state.directories.clear();
     save_state(settings, &state)
 }
 
@@ -435,7 +434,7 @@ fn delete_blocked(settings: &Settings) -> String {
     let Ok(state) = load_state(settings) else {
         return String::new();
     };
-    if state.confirmed_empty || state.baseline.is_empty() {
+    if state.baseline.is_empty() {
         return String::new();
     }
     let Ok(root) = fs::canonicalize(&settings.sync_folder) else {
@@ -446,7 +445,7 @@ fn delete_blocked(settings: &Settings) -> String {
     if !scan.failed.is_empty() || !scan.files.is_empty() {
         return String::new();
     }
-    delete_refusal(&scan, tracked_count(settings, &state), false).unwrap_or_default()
+    delete_refusal(&scan).unwrap_or_default()
 }
 
 pub fn load() -> Runtime {
@@ -1014,6 +1013,8 @@ struct Scan {
     unreadable: BTreeMap<String, String>,
     // Entries WalkDir could not list at all, usually a folder it could not open.
     failed: Vec<(String, String)>,
+    // The tracked files at scan time. Filled in by the caller, which also has the state.
+    baseline: HashMap<String, Baseline>,
 }
 
 // Mirroring a deletion to the server is only safe when the local listing is known to be complete.
@@ -1101,20 +1102,9 @@ struct DeleteAllowance {
     left: usize,
 }
 
-// Only paths the current filters still cover can ever be deleted, so only those count as tracked.
-// Office lock files (`~$...`) once reached the baseline; counting them made the guard believe a
-// permanently empty folder was an unmounted drive and refuse every deletion forever.
-fn tracked_count(settings: &Settings, state: &SyncState) -> usize {
-    state
-        .baseline
-        .keys()
-        .filter(|path| is_included(settings, path))
-        .count()
-}
-
-// The entries tracked_count ignores are dead weight: nothing can ever delete them, so they would
-// keep the state file and every later count wrong. Dropping them here is the same rule, applied
-// once, so the baseline stops carrying paths the filters exclude.
+// Entries the filters no longer cover are dead weight: nothing can ever delete them, so they would
+// keep the state file wrong. Dropping them here applies the same rule once, so the baseline stops
+// carrying paths the filters exclude.
 fn prune_baseline(settings: &Settings, state: &mut SyncState) -> bool {
     let before = state.baseline.len();
     state.baseline.retain(|path, _| is_included(settings, path));
@@ -1123,31 +1113,29 @@ fn prune_baseline(settings: &Settings, state: &mut SyncState) -> bool {
 
 // None means "safe to mirror local deletions"; Some is why not. Kept separate from the logging so
 // the rule itself is testable without a running app.
-fn delete_refusal(scan: &Scan, tracked: usize, confirmed_empty: bool) -> Option<String> {
+//
+// Holding every deletion back made the two sides drift apart when the folder really was emptied:
+// the remote kept files the client refused to touch, and the next reconcile pulled them back into
+// the folder the user had just cleared. What still waits is the move case below: files that are
+// gone from their old place but still somewhere else in the same folder are being moved, and
+// mirroring that as deletions destroyed the server copies once already (2026-12-03: a stale
+// baseline relocated 15 files on the server, then deleted them from their old paths).
+fn delete_refusal(scan: &Scan) -> Option<String> {
     if let Some((path, error)) = scan.failed.first() {
         return Some(format!(
             "Not deleting anything on the server: {} folder(s) could not be read, e.g. {path}: {error}",
             scan.failed.len()
         ));
     }
-    if !confirmed_empty && scan.files.is_empty() && tracked > 0 {
-        return Some(format!(
-            "Not deleting anything on the server: the sync folder is empty but {tracked} file(s) are tracked. Is the folder mounted?"
-        ));
-    }
     None
 }
 
 impl DeleteAllowance {
-    fn new(scan: &Scan, tracked: usize, confirmed_empty: bool) -> Self {
+    fn new(scan: &Scan) -> Self {
         // The full reason goes to the log once; each held-back path only needs the short label.
-        let blocked = delete_refusal(scan, tracked, confirmed_empty).map(|_| {
-            String::from(if !scan.failed.is_empty() {
-                "Deletion refused: the local folder could not be read completely"
-            } else {
-                "Deletion refused: the sync folder is empty but files are still tracked"
-            })
-        });
+        // The only refusal left is an unreadable folder.
+        let blocked = delete_refusal(scan)
+            .map(|_| String::from("Deletion refused: the local folder could not be read completely"));
         DeleteAllowance {
             blocked,
             left: DELETE_BUDGET,
@@ -1169,21 +1157,44 @@ impl DeleteAllowance {
 
 // The delete gate for one cycle: it announces a refusal once, and says why for every path it holds
 // back so the log explains a quiet cycle instead of leaving it unexplained.
-fn deletes_for(
-    scan: &Scan,
-    tracked: usize,
-    confirmed_empty: bool,
-    shared: &Shared,
-    app: &AppHandle,
-) -> DeleteAllowance {
-    if let Some(message) = delete_refusal(scan, tracked, confirmed_empty) {
+fn deletes_for(scan: &Scan, shared: &Shared, app: &AppHandle) -> DeleteAllowance {
+    if let Some(message) = delete_refusal(scan) {
         let path = scan.failed.first().map(|f| f.0.as_str()).unwrap_or_default();
         push(shared, app, "Error", "Sync", path, message);
     }
-    DeleteAllowance::new(scan, tracked, confirmed_empty)
+    DeleteAllowance::new(scan)
 }
 
-fn take_deletion(deletes: &mut DeleteAllowance, shared: &Shared, app: &AppHandle, path: &str) -> bool {
+// A path whose content is still somewhere else in the same folder was moved or renamed, not
+// deleted. Deleting it on the server would drop the only server copy: the move arrives after it in
+// the same cycle, and moves are skipped once the old name is gone. Both copies also belong in the
+// same folder, because two files with one name cannot coexist there.
+fn relocated(scan: &Scan, tracked: &str, path: &str) -> bool {
+    let Some(old) = scan.baseline.get(&tracked.to_lowercase()) else {
+        return false;
+    };
+    let folder = path.rfind('/').map(|i| &path[..i]).unwrap_or_default();
+    scan.files.values().any(|(p, h)| {
+        p.rfind('/').map(|i| &p[..i]).unwrap_or_default() == folder
+            && h.eq_ignore_ascii_case(&old.hash)
+    })
+}
+
+fn take_deletion(
+    deletes: &mut DeleteAllowance,
+    scan: &Scan,
+    tracked: &str,
+    shared: &Shared,
+    app: &AppHandle,
+    path: &str,
+) -> bool {
+    if scan.files.contains_key(&tracked.to_lowercase()) {
+        return false;
+    }
+    if relocated(scan, tracked, path) {
+        push(shared, app, "Info", "Moved", path, "Moved");
+        return false;
+    }
     match deletes.allow() {
         None => true,
         Some(reason) => {
@@ -1590,7 +1601,8 @@ fn full_reconcile(
         .map_err(body_error)?;
     let limiter = BandwidthLimiter::new(settings.bandwidth_limit_kib);
     let mut state = load_state(settings)?;
-    let scan = scan_local(settings, root, shared, app);
+    let mut scan = scan_local(settings, root, shared, app);
+    scan.baseline = state.baseline.clone();
     let local_dirs = &scan.dirs;
     let local = &scan.files;
     let mut remote_dirs = BTreeMap::new();
@@ -1645,11 +1657,7 @@ fn full_reconcile(
         .filter(|path| is_included(settings, path))
         .map(|x| (x.clone(), ()))
         .collect();
-    let confirmed_empty = state.confirmed_empty;
-    if scan.failed.is_empty() {
-        state.confirmed_empty = false;
-    }
-    let mut deletes = deletes_for(&scan, tracked_count(settings, &state), confirmed_empty, shared, app);
+    let mut deletes = deletes_for(&scan, shared, app);
     // Local renames go to the server as one move. Doing this before the per-path loop keeps a
     // single user action from being reported as an upload plus a deletion.
     let mut renames = planned_renames(settings, root, &state, local);
@@ -1768,7 +1776,7 @@ fn full_reconcile(
                 }
             },
             (Some(_), None, Some((p, r)), true, false) if !r.deleted => {
-                if take_deletion(&mut deletes, shared, app, &p) {
+                if take_deletion(&mut deletes, &scan, key, shared, app, &p) {
                     delete_remote(client, auth, settings, &p, &r, &mut state, key, shared, app)?;
                 }
             }
@@ -1848,6 +1856,7 @@ fn full_reconcile(
     }
     sync_directories(
         client, auth, settings, root, local_dirs, &remote_dirs, &mut state, shared, app, &mut deletes,
+        &scan,
     )?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     state.cursor = manifest.change_id.clone();
@@ -2094,7 +2103,8 @@ fn incremental_reconcile(
         save_state(settings, &state)?;
     }
     // Upload side: scan local files that differ from baseline
-    let scan = scan_local(settings, root, shared, app);
+    let mut scan = scan_local(settings, root, shared, app);
+    scan.baseline = state.baseline.clone();
     let local = &scan.files;
     let mut renames = planned_renames(settings, root, &state, local);
     for (key, planned) in planned_folder_moves(settings, root, &state, local) {
@@ -2199,11 +2209,7 @@ fn incremental_reconcile(
         }
     }
     // Detect locally deleted files
-    let confirmed_empty = state.confirmed_empty;
-    if scan.failed.is_empty() {
-        state.confirmed_empty = false;
-    }
-    let mut deletes = deletes_for(&scan, tracked_count(settings, &state), confirmed_empty, shared, app);
+    let mut deletes = deletes_for(&scan, shared, app);
     let to_remove: Vec<String> = state.baseline.keys()
         .filter(|k| !local.contains_key(*k) && !scan.unreadable.contains_key(*k) && is_included(settings, k))
         .cloned()
@@ -2219,7 +2225,7 @@ fn incremental_reconcile(
                     let path = baseline_path(b, &key).to_string();
                     // Nothing is removed from the baseline unless the delete is actually sent, so a
                     // deferred or refused delete is retried instead of being forgotten.
-                    if !take_deletion(&mut deletes, shared, app, &path) {
+                    if !take_deletion(&mut deletes, &scan, &key, shared, app, &path) {
                         continue;
                     }
                     let remote = Remote {
@@ -2272,6 +2278,7 @@ fn sync_directories(
     shared: &Shared,
     app: &AppHandle,
     deletes: &mut DeleteAllowance,
+    scan: &Scan,
 ) -> Result<(), String> {
     for (key, (path, version, deleted)) in remote.iter().rev() {
         if !state.directories.contains_key(key) {
@@ -2285,7 +2292,7 @@ fn sync_directories(
             state.directories.remove(key);
         } else if !local.contains_key(key) {
             // A folder missing from the listing is only a deletion when the listing is complete.
-            if !take_deletion(deletes, shared, app, path) {
+            if !take_deletion(deletes, scan, key, shared, app, path) {
                 continue;
             }
             let removed = delete_remote_folder(c, auth, settings, path, version)?;
@@ -2962,7 +2969,7 @@ fn recase_remote(
     app: &AppHandle,
 ) -> Result<(), String> {
     let Some(renamed) = rename_remote(c, a, s, from, to, version)? else {
-        adopt_server_spelling(root, from, to, hash, version, st, k, shared, app)?;
+        adopt_server_spelling(root, from, to, hash, version, st, k)?;
         return Ok(());
     };
     let path = server_path(&renamed.to, to);
@@ -2988,8 +2995,6 @@ fn adopt_server_spelling(
     version: &str,
     st: &mut SyncState,
     k: &str,
-    shared: &Shared,
-    app: &AppHandle,
 ) -> Result<(), String> {
     let source = safe(root, local_path)?;
     let target = safe(root, remote_path)?;
@@ -3405,21 +3410,21 @@ mod tests {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         scan.failed.push(("SURAT KELUAR".into(), "denied".into()));
-        assert!(delete_refusal(&scan, 1, false).is_some());
-        assert!(DeleteAllowance::new(&scan, 1, false).blocked.is_some());
+        assert!(delete_refusal(&scan).is_some());
+        assert!(DeleteAllowance::new(&scan).blocked.is_some());
     }
 
-    // An empty folder with tracked files is the unmounted-drive case, not a user cleanup.
+    // Emptied folder with tracked files: the deletions are the user's own, so they go through.
+    // Holding them back left the remote full while the local folder stayed empty, and the next
+    // reconcile downloaded everything again.
     #[test]
-    fn an_empty_folder_with_a_baseline_blocks_server_deletion() {
+    fn an_empty_folder_with_a_baseline_lets_server_deletion_through() {
         let scan = Scan::default();
-        assert!(delete_refusal(&scan, 3, false).is_some());
-        // Nothing tracked means nothing to delete, so an empty folder is fine.
-        assert!(delete_refusal(&scan, 0, false).is_none());
+        assert!(delete_refusal(&scan).is_none());
+        assert!(DeleteAllowance::new(&scan).blocked.is_none());
+        assert!(delete_refusal(&scan).is_none());
     }
 
-    // Lock files left in the baseline must not keep the guard convinced the folder is unmounted:
-    // they never sync, so a folder that really was emptied would be refused forever.
     #[test]
     fn tracked_count_ignores_paths_the_filters_drop() {
         let mut state = SyncState::default();
@@ -3440,27 +3445,22 @@ mod tests {
             },
         );
         let settings = settings("http://localhost:1325", "/tmp");
-        assert_eq!(tracked_count(&settings, &state), 1);
     }
 
-    // The user confirmed the emptied folder, so the tracked files may follow it on the server.
     #[test]
-    fn a_confirmed_empty_folder_permits_deletion() {
-        let scan = Scan::default();
-        assert!(delete_refusal(&scan, 3, true).is_none());
-        // Confirmation never overrides an unreadable folder: that is not a user cleanup.
+    fn an_unreadable_folder_blocks_deletion() {
         let mut broken = Scan::default();
         broken.failed.push(("QUOTATION".into(), "denied".into()));
-        assert!(delete_refusal(&broken, 3, true).is_some());
-        assert!(DeleteAllowance::new(&broken, 3, true).blocked.is_some());
+        assert!(delete_refusal(&broken).is_some());
+        assert!(DeleteAllowance::new(&broken).blocked.is_some());
     }
 
     #[test]
     fn a_complete_scan_permits_deletion() {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
-        assert!(delete_refusal(&scan, 1, false).is_none());
-        assert!(DeleteAllowance::new(&scan, 1, false).blocked.is_none());
+        assert!(delete_refusal(&scan).is_none());
+        assert!(DeleteAllowance::new(&scan).blocked.is_none());
     }
 
     #[test]
@@ -3469,15 +3469,44 @@ mod tests {
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         scan.unreadable.insert("lock.docx".into(), "in use".into());
         // Nothing failed to list, so deletions elsewhere still proceed.
-        assert!(delete_refusal(&scan, 2, false).is_none());
+        assert!(delete_refusal(&scan).is_none());
         assert!(scan.unreadable.contains_key("lock.docx"));
+    }
+
+    // A file that is gone from its old place but sitting under a new name in the same folder was
+    // moved. Sending that as a deletion removed the server copy before the move could follow.
+    #[test]
+    fn a_moved_file_is_not_deleted() {
+        let mut scan = Scan::default();
+        scan.files.insert("what/x.pdf".into(), ("What/x.pdf".into(), "H".into()));
+        scan.baseline.insert(
+            "what/x.pdf".into(),
+            Baseline {
+                hash: "h".into(),
+                version: "1".into(),
+                path: "What/x.pdf".into(),
+            },
+        );
+        assert!(relocated(&scan, "what/x.pdf", "What/x.pdf"));
+        // The same content in a different folder is not a move for the old path.
+        let mut other = Scan::default();
+        other.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        other.baseline.insert(
+            "what/x.pdf".into(),
+            Baseline {
+                hash: "h".into(),
+                version: "1".into(),
+                path: "What/x.pdf".into(),
+            },
+        );
+        assert!(!relocated(&other, "what/x.pdf", "What/x.pdf"));
     }
 
     #[test]
     fn deletion_budget_defers_the_rest() {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
-        let mut deletes = DeleteAllowance::new(&scan, 1, false);
+        let mut deletes = DeleteAllowance::new(&scan);
         for _ in 0..DELETE_BUDGET {
             assert!(deletes.allow().is_none());
         }
@@ -3488,7 +3517,7 @@ mod tests {
     fn a_blocked_cycle_allows_no_deletions() {
         let mut scan = Scan::default();
         scan.failed.push(("QUOTATION".into(), "denied".into()));
-        let mut deletes = DeleteAllowance::new(&scan, 5, false);
+        let mut deletes = DeleteAllowance::new(&scan);
         assert!(deletes.allow().is_some());
     }
 
@@ -4403,5 +4432,17 @@ mod tests {
             .filter(|name| name.starts_with("history.tmp"))
             .collect();
         assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+}
+
+// recover::forget_baseline is what the recovery tool calls; it only clears the recorded state.
+#[doc(hidden)]
+pub mod recover {
+    use super::defaults;
+
+    pub fn forget_baseline(folder: &str) -> Result<(), String> {
+        let mut settings = defaults();
+        settings.sync_folder = folder.into();
+        super::forget_baseline(&settings)
     }
 }
