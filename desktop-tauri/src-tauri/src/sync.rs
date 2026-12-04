@@ -792,6 +792,18 @@ fn transfer_is_complete(expected: i64, received: u64) -> bool {
     expected < 0 || received == expected as u64
 }
 
+// etag_matches_version answers whether a response carries the version the manifest promised. A
+// proxy in front of the server may downgrade a strong ETag to a weak one (`"7"` becomes `W/"7"`)
+// for content it rewrites, and an exact string compare then read every such file as "changed again"
+// and skipped it forever: three images never downloaded, one warning per cycle, no error.
+fn etag_matches_version(etag: Option<&str>, version: &str) -> bool {
+    let Some(etag) = etag.map(|x| x.trim().trim_start_matches("W/")) else {
+        // No ETag at all: nothing to compare against, so trust the bytes the body carries.
+        return true;
+    };
+    etag.trim_matches('"') == version
+}
+
 fn percent_of(done: u64, total: Option<u64>) -> Option<u8> {
     total
         .filter(|t| *t > 0)
@@ -3150,9 +3162,10 @@ fn download(
         return Ok(());
     }
     response = response.error_for_status().map_err(|e| e.to_string())?;
-    if response.headers().get(ETAG).and_then(|x| x.to_str().ok())
-        != Some(&format!("\"{}\"", r.version))
-    {
+    if !etag_matches_version(
+        response.headers().get(ETAG).and_then(|x| x.to_str().ok()),
+        &r.version,
+    ) {
         // The file was replaced again between the manifest read and this request, so these bytes are
         // already outdated. Retrying immediately can race forever on a file that keeps changing;
         // skip the path and let a later cycle pick up the settled version.
@@ -3711,6 +3724,17 @@ mod tests {
         assert!(transfer_is_complete(-1, 4096));
         assert!(transfer_is_complete(4096, 4096));
         assert!(!transfer_is_complete(4096, 4095));
+    }
+
+    // Cloudflare turns `"27211"` into `W/"27211"` for images it rewrites. Comparing the strings
+    // exactly marked every such download stale, so the file never arrived and every cycle logged
+    // "File changed on the server; retrying next cycle".
+    #[test]
+    fn a_weak_etag_still_names_the_same_version() {
+        assert!(etag_matches_version(Some("\"7\""), "7"));
+        assert!(etag_matches_version(Some("W/\"7\""), "7"));
+        assert!(!etag_matches_version(Some("W/\"8\""), "7"));
+        assert!(etag_matches_version(None, "7"));
     }
 
     #[test]

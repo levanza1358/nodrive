@@ -39,7 +39,10 @@ always has a version to match against.
 2. Scan included local files and calculate SHA-256 hashes.
 3. Fetch `/api/v1/manifest` and changes after the saved cursor.
 4. Compare local, remote, and baseline states.
-5. Upload, download, or delete using conditional requests and ETags.
+5. Upload, download, or delete using conditional requests and ETags. A download accepts a weak
+   ETag on the same version: a proxy in front of the server downgrades `"7"` to `W/"7"` for content
+   it rewrites, and an exact string compare read every such file as "changed again" and skipped it
+   forever (three images never arrived, one warning per cycle, no error).
 6. Preserve simultaneous edits as conflict copies instead of silently overwriting one side.
 7. Persist the new baseline, cursor, and a checkpoint (`{at, change_id, full}` in
    `sync-state.json`) only after successful reconciliation. The checkpoint is what the desktop shows
