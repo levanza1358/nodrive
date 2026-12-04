@@ -117,9 +117,19 @@ leftover active rows are cleared when a cycle ends.
 
 A server/folder pair is a binding, identified by a profile directory derived from the server URL and
 the canonical folder path. A binding is new until its profile stores `sync-state.json`; the first bind
-requires an empty folder so existing local files are never mistaken for content to upload. Resetting
-client data deletes settings, the stored password, all profile baselines, and logs, leaving
-synchronized files untouched on both sides so the user can link a fresh empty folder.
+requires an empty folder so existing local files are never mistaken for content to upload. The setup
+screen offers that folder (`Choose…` opens a directory picker, prefilled with the app's own default),
+and a rejection names the folder it refused. Resetting client data deletes settings, the stored
+password, all profile baselines, and logs, leaving synchronized files untouched on both sides so the
+user can link a fresh empty folder.
+
+A first bind is read-only towards the server. It pulls the whole server copy in, then lists the
+folder **again** before reconciling: the listing taken at the start of the cycle predates those
+downloads, so every file just pulled in looks absent locally and the delete arm would mirror that as
+a user deletion. On 2026-12-04 that tombstoned 23 files on the server (62 on 2026-12-03); the next
+cycle preserved the local copies as `(conflict …)` duplicates and the originals survived only in
+version history. `DeleteAllowance` also refuses deletion outright for that one cycle, because the
+wipe guard counts against the baseline and a first bind has none.
 
 ## Stale baseline and 412
 
