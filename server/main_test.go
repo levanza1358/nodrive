@@ -627,7 +627,7 @@ func TestInstallCraftVerifiesAndExtracts(t *testing.T) {
 	}
 	root := "wordcraft-web-0.19.1/"
 	good := archive(map[string]string{
-		root + "index.html":           "<!doctype html>",
+		root + "index.html":             "<!doctype html>",
 		root + "assets/app-abc_bg.wasm": "wasm",
 	})
 	target := filepath.Join(state, "office", "wordcraft")
@@ -647,7 +647,7 @@ func TestInstallCraftVerifiesAndExtracts(t *testing.T) {
 		t.Fatalf("marker = %+v", m)
 	}
 	bad := archive(map[string]string{
-		root + "index.html":    "<!doctype html>",
+		root + "index.html":       "<!doctype html>",
 		root + "../../escape.txt": "no",
 	})
 	escapeTarget := filepath.Join(state, "office", "deckcraft")
@@ -1425,6 +1425,54 @@ func TestSearchStatsAndBatchDelete(t *testing.T) {
 	w = call(s.batchDelete, "POST", "/api/files/batch-delete", `{"paths":["docs/Alpha.txt","beta.txt"]}`)
 	if w.Code != 200 || !s.meta.Files["docs/Alpha.txt"].Deleted || !s.meta.Files["beta.txt"].Deleted {
 		t.Fatalf("batch delete failed: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestStorageStatsBreakDownByTopLevelFolder(t *testing.T) {
+	s, _, _ := testServer(t)
+	for path, body := range map[string]string{
+		"docs/a.txt":     "aaa",
+		"docs/sub/b.txt": "bb",
+		"photos/c.txt":   "c",
+		"root.txt":       "dddd",
+	} {
+		w := request(s, "PUT", "/api/v1/files/"+path, strings.NewReader(body), map[string]string{"If-None-Match": "*"})
+		if w.Code != 200 {
+			t.Fatalf("put %s: %d %s", path, w.Code, w.Body.String())
+		}
+	}
+	w := call(s.storageStats, "GET", "/api/storage/stats", "")
+	if w.Code != 200 {
+		t.Fatalf("stats: %d %s", w.Code, w.Body.String())
+	}
+	var out struct {
+		Folders []struct {
+			Path  string `json:"path"`
+			Bytes int64  `json:"bytes"`
+			Files int    `json:"files"`
+		} `json:"folders"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string][2]int64{}
+	for _, f := range out.Folders {
+		got[f.Path] = [2]int64{f.Bytes, int64(f.Files)}
+	}
+	// A nested file counts toward its top-level folder, and a file at the root is its own bucket
+	// with an empty path, so the numbers add up to the live total without double counting.
+	for path, want := range map[string][2]int64{
+		"docs":   {5, 2},
+		"photos": {1, 1},
+		"":       {4, 1},
+	} {
+		if got[path] != want {
+			t.Fatalf("folder %q = %v, want %v (all: %v)", path, got[path], want, got)
+		}
+	}
+	// Largest first, so the dashboard can show the top entries without sorting itself.
+	if len(out.Folders) > 1 && out.Folders[0].Path != "docs" {
+		t.Fatalf("folders not sorted by size: %v", out.Folders)
 	}
 }
 

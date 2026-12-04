@@ -1,3 +1,4 @@
+mod events;
 mod secret;
 pub mod sync;
 mod update;
@@ -72,6 +73,7 @@ fn save_settings(
     exclude_patterns: Vec<String>,
     bandwidth_limit_kib: u64,
     schedule_interval_minutes: u64,
+    transfer_parallelism: u64,
 ) -> Result<Snapshot, String> {
     let settings = Settings {
         server_url: server_url.trim_end_matches('/').to_string(),
@@ -81,6 +83,7 @@ fn save_settings(
         exclude_patterns,
         bandwidth_limit_kib,
         schedule_interval_minutes,
+        transfer_parallelism,
     };
     sync::validate(&settings)?;
     let first_bind = sync::is_new_binding(&settings);
@@ -260,6 +263,26 @@ fn build_info() -> BuildInfo {
 #[tauri::command]
 fn server_version(server_url: String) -> Option<String> {
     sync::server_version(&server_url)
+}
+
+// server_folders lets the settings screen offer the server's top-level folders as checkboxes.
+#[tauri::command]
+fn server_folders(
+    state: State<'_, AppState>,
+    server_url: String,
+    password: String,
+) -> Result<Vec<String>, String> {
+    // An empty password means "the one already saved", the same rule save_settings uses, so the
+    // folder picker works without retyping it.
+    let password = if password.is_empty() {
+        state.0.lock().map_err(|e| e.to_string())?.password.clone()
+    } else {
+        password
+    };
+    if password.is_empty() {
+        return Err("Enter the password first".into());
+    }
+    sync::server_folders(&server_url, &password)
 }
 
 // release_history feeds the settings changelog. The UI opens it on demand so an offline machine
@@ -621,7 +644,7 @@ fn worker(app: AppHandle, shared: Shared) {
         let mut last_run = None;
         let mut generation = 0;
         loop {
-            let (running, interval, current_generation, fs_dirty) = shared
+            let (running, interval, current_generation, fs_dirty, streaming) = shared
                 .lock()
                 .map(|x| {
                     (
@@ -631,13 +654,20 @@ fn worker(app: AppHandle, shared: Shared) {
                         x.snapshot.settings.schedule_interval_minutes,
                         x.generation,
                         x.fs_dirty,
+                        x.streaming,
                     )
                 })
-                .unwrap_or((false, 0, generation, false));
+                .unwrap_or((false, 0, generation, false, false));
             let due = last_run
                 .map(|last: std::time::Instant| {
                     last.elapsed()
-                        >= Duration::from_secs(if interval == 0 { 5 } else { interval * 60 })
+                        >= Duration::from_secs(if interval != 0 {
+                            interval * 60
+                        } else if streaming {
+                            30
+                        } else {
+                            5
+                        })
                 })
                 .unwrap_or(true);
             apply_tray(&app, running);
@@ -797,6 +827,7 @@ pub fn run() {
             }
             worker(app.handle().clone(), shared.clone());
             watch::start(shared.clone());
+            events::start(shared.clone());
             update::start(shared.clone());
             Ok(())
         })
@@ -819,6 +850,7 @@ pub fn run() {
             build_info,
             platform_info,
             server_version,
+            server_folders,
             release_history,
             open_sync_folder,
             open_log,

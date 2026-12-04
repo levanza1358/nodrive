@@ -13,6 +13,7 @@ Dokumentasi ini menjelaskan peran dan tanggung jawab setiap agent/subagent dalam
 | `api.md` | Kontrak HTTP server | Saat menambah/mengubah endpoint |
 | `sync.md` | Detail protokol sync v1 | Saat mengubah `sync.rs` |
 | `security.md` | Model ancaman dan hardening | Saat menyentuh auth, share, deploy |
+| `parity.md` | Target paritas Google Drive: tabel status, urutan kerja, non-goal | Saat memilih fitur berikutnya |
 | `testing.md` | Strategi dan perintah test | Sebelum melapor selesai |
 | `setup.md`, `deploy/` | Instalasi lokal dan deployment VPS | Saat menyiapkan environment |
 | `.agents/skills/` | Skill yang bisa dipanggil agent | Lihat bagian **Skill** |

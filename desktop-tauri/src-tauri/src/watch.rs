@@ -128,6 +128,7 @@ mod tests {
             exclude_patterns: vec!["*.tmp".into()],
             bandwidth_limit_kib: 0,
             schedule_interval_minutes: 0,
+            transfer_parallelism: 4,
         }
     }
 

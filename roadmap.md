@@ -23,6 +23,16 @@
 - [x] Optional Collabora/WOPI Office editing behind HTTPS.
 - [x] Version history retention cap (`MAX_VERSIONS_PER_FILE`).
 - [x] Content-hashed static asset URLs so a CDN cannot serve a stale `app.js`.
+- [x] Last-writer-wins sync with no conflict copies.
+- [x] Push change events (SSE `/api/v1/events`) with a 30 s poll fallback.
+- [x] Parallel downloads (`transfer_parallelism`, default 4, cap 8).
+- [x] Delta upload: only changed 4 MiB blocks leave the device.
+- [x] Server folder picker for selective sync in the desktop settings.
+- [x] Starred and Recent views, with `Shared` alongside them.
+- [x] Per-file comments with resolve, in the web preview panel.
+- [x] Content search across text, Office, and PDF, cached per version.
+- [x] Per-folder storage usage on the dashboard.
+- [x] Google Drive parity specification and work order in `parity.md`.
 
 ## Validation and release
 

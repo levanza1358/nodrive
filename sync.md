@@ -97,6 +97,11 @@ Changing filters can leave previously synchronized files on either side; NoDrive
 - Local edits do not wait for the interval: a folder watcher debounces the burst a save produces
   (1.5 s of quiet) and wakes the worker immediately. The interval still governs server-side checks,
   so remote changes appear within one interval at most.
+- Server edits do not wait either: the client holds an event stream (`GET /api/v1/events`) and turns
+  any event into the same immediate wake-up. While the stream is up the fallback poll drops from 5 s
+  to 30 s, because an event already covers every change. A stream that cannot be opened (older
+  server, buffering proxy) leaves the 5 s poll in charge, so a remote change still lands within one
+  poll.
 - The watcher ignores the client's own temporary files (`.nodrive-*`, `*.nodrive-part`) and every
   path filtered by include roots or exclusion patterns, and it drops events produced while a cycle
   is running so its own downloads cannot trigger a redundant follow-up cycle.
@@ -105,6 +110,15 @@ Changing filters can leave previously synchronized files on either side; NoDrive
 - Positive bandwidth: aggregate KiB/s limit shared by all uploads and downloads in a sync cycle.
 
 One limiter is shared across transfers in a sync cycle, so aggregate transfer traffic observes the configured rate.
+
+- Downloads on a first bind run in a bounded worker pool (`transfer_parallelism`, default 4, hard
+  cap 8). Only the transfer itself runs in a worker; the cycle thread applies every result and writes
+  the baseline, so `sync-state.json` keeps a single writer and a delete can never be reordered ahead
+  of its upload. A per-file failure stays attached to its own path.
+- Files at or above 8 MiB upload as 4 MiB blocks: the client sends only the blocks the server lacks,
+  so editing one region costs one block instead of the whole file. A server that predates the block
+  endpoints answers `404` and the client falls back to the resumable upload. A `412` on the commit is
+  reported like any other precondition failure, so the next cycle retries with the right version.
 
 ## Activity reporting
 

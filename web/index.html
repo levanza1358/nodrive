@@ -30,6 +30,8 @@
     <symbol id="i-eye" viewBox="0 0 16 16"><path d="M1.4 8S3.9 3.9 8 3.9 14.6 8 14.6 8 12.1 12.1 8 12.1 1.4 8 1.4 8Z"/><circle cx="8" cy="8" r="2"/></symbol>
     <symbol id="i-pencil" viewBox="0 0 16 16"><path d="M11.4 2.6a1.9 1.9 0 0 1 2.7 2.7L5.5 13.9l-3.3.8.8-3.3Z"/><path d="m10.2 3.8 2 2"/></symbol>
     <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="5.9"/><path d="M8 4.6V8l2.3 1.6"/></symbol>
+    <symbol id="i-star" viewBox="0 0 16 16"><path d="M8 2.4l1.72 3.5 3.86.56-2.79 2.72.66 3.84L8 11.2l-3.45 1.82.66-3.84L2.42 6.46l3.86-.56Z"/></symbol>
+    <symbol id="i-comment" viewBox="0 0 16 16"><path d="M13.4 9.3a1.9 1.9 0 0 1-1.9 1.9H5.6L2.6 13.6V3.7a1.9 1.9 0 0 1 1.9-1.9h7a1.9 1.9 0 0 1 1.9 1.9Z"/></symbol>
     <symbol id="i-share" viewBox="0 0 16 16"><circle cx="12" cy="3.8" r="2.1"/><circle cx="4" cy="8" r="2.1"/><circle cx="12" cy="12.2" r="2.1"/><path d="m5.9 7 4.2-2.2M5.9 9l4.2 2.2"/></symbol>
     <symbol id="i-type" viewBox="0 0 16 16"><path d="M3 4.6V3h10v1.6"/><path d="M8 3v10"/><path d="M5.8 13h4.4"/></symbol>
     <symbol id="i-copy" viewBox="0 0 16 16"><rect x="5.4" y="5.4" width="8.2" height="8.2" rx="1.8"/><path d="M10.6 5.4V4.2A1.8 1.8 0 0 0 8.8 2.4H4.2A1.8 1.8 0 0 0 2.4 4.2v4.6a1.8 1.8 0 0 0 1.8 1.8h1.2"/></symbol>
@@ -73,6 +75,8 @@
       <nav aria-label="Main navigation">
         <button data-view="dashboard"><span aria-hidden="true"><svg class="ic"><use href="#i-grid"/></svg></span>Dashboard</button>
         <button data-view="files" class="nav-active"><span aria-hidden="true"><svg class="ic"><use href="#i-folder"/></svg></span>Files</button>
+        <button data-view="recent"><span aria-hidden="true"><svg class="ic"><use href="#i-clock"/></svg></span>Recent</button>
+        <button data-view="starred"><span aria-hidden="true"><svg class="ic"><use href="#i-star"/></svg></span>Starred</button>
         <button data-view="search"><span aria-hidden="true"><svg class="ic"><use href="#i-search"/></svg></span>Search</button>
         <button data-view="trash"><span aria-hidden="true"><svg class="ic"><use href="#i-trash"/></svg></span>Trash</button>
         <button data-view="shares"><span aria-hidden="true"><svg class="ic"><use href="#i-link"/></svg></span>Shares</button>
@@ -101,6 +105,7 @@
       <form id="searchForm" class="search-form hidden" role="search">
         <label class="sr-only" for="searchInput">Search files</label>
         <input id="searchInput" type="search" placeholder="Search" required>
+        <label class="search-content"><input id="searchContent" type="checkbox"> Inside files</label>
         <button class="primary" type="submit">Search</button>
       </form>
       <div id="bulkBar" class="bulk-bar hidden"><strong id="selectedCount">0 selected</strong><div class="bulk-actions"><button id="bulkDownloadButton" class="secondary" type="button">Download as ZIP</button><button id="bulkDeleteButton" class="danger-button" type="button">Delete selected</button></div></div>
@@ -119,6 +124,14 @@
   <dialog id="previewDialog">
     <div class="dialog-head"><strong id="previewTitle"></strong><button id="closePreview" class="icon-button" aria-label="Close preview"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
     <div id="previewBody" class="preview-body"></div>
+    <section id="previewComments" class="comments" aria-label="Comments">
+      <ol id="commentList" class="comment-list" aria-live="polite"></ol>
+      <form id="commentForm" class="comment-form">
+        <label class="sr-only" for="commentInput">Add a comment</label>
+        <input id="commentInput" type="text" maxlength="4000" placeholder="Add a comment" autocomplete="off" required>
+        <button class="primary" type="submit">Comment</button>
+      </form>
+    </section>
   </dialog>
   <dialog id="officeDialog" class="office-dialog">
     <div id="officeShell">

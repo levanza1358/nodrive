@@ -50,6 +50,45 @@ WOPI host allowlist to the exact NoDrive HTTPS hostname.
 
 Stale preconditions return `412`; missing mutation preconditions return `428`.
 
+### Delta upload
+
+For files at or above 8 MiB the client sends only the blocks the server lacks. Blocks are 4 MiB,
+hashed with SHA-256, and the store is content-addressed: a block survives at a different path and in
+a later version, which is what makes an edit cost one block instead of the whole file.
+
+1. `POST /v1/blocks` with `{"path":"file","size":N,"hash":"<sha256 of whole file>","blocks":["<sha256>",…]}` returns `201 {id, size, block_size, missing:[index…]}`. The block list must have exactly `ceil(size / 4 MiB)` entries; a mismatched list is `400 invalid_blocks`.
+2. `PUT /v1/blocks/{id}/{index}` sends one block's raw bytes. Its length must match the position (every block full except the last), and its bytes must hash to the digest claimed in step 1, otherwise `400 block_mismatch`.
+3. `POST /v1/blocks/{id}/commit` with the usual `If-Match` / `If-None-Match: *` precondition assembles the file, proves the whole-file hash, and commits through the same path a raw PUT uses. A commit that still lacks blocks answers `409 blocks_missing` with the missing indexes; a file whose assembled hash disagrees with the declared one answers `400 hash_mismatch`.
+
+`GET /v1/meta` reports `capabilities.delta_upload`. A server that predates this answers `404` on
+step 1, and the client falls back to the resumable upload. Sessions expire after 24 hours; stored
+blocks are pruned after 30 days. The store is a cache, never state: losing it costs bandwidth, not
+data.
+
+### Starred
+
+- `GET /v1/starred` — `{"paths":[...]}`. Only live files and folders are listed; a star on a deleted path is kept so a restore brings it back for free.
+- `POST /v1/starred` — body `{"path":"…"}`; idempotent. Past 500 entries answers `409 too_many_starred`.
+- `DELETE /v1/starred` — body `{"path":"…"}`; idempotent, so a double click costs nothing.
+
+Stars live in server state and are never synced: starring a file on one device must not create a
+marker file on another.
+
+### Recent
+
+`GET /v1/recent?limit=20` — the change log newest-first, once per path, skipping deletions.
+`limit` is clamped to 1..100. Each entry is `{path, name, is_directory, size, version, modified_at}`.
+
+### Comments
+
+- `GET /v1/comments?path=file` — `{"comments":[{id, path, body, created_at, resolved_at?}]}`, oldest first, capped at the newest 200.
+- `POST /v1/comments` — body `{"path":"file","body":"text"}`. `400 invalid_body` for an empty note, `413 comment_too_long` past 4000 bytes, `404 not_found` for a path that does not exist, `409 too_many_comments` past 200 notes on one path.
+- `POST /v1/comments/{id}/resolve` — stamps `resolved_at`. The note stays readable; resolving is a state change, not a deletion.
+- `DELETE /v1/comments/{id}` — removes the note. A second delete is `404`.
+
+Comments live in server state and never sync. Trashing a file keeps them, because the file can come
+back; the trash purge drops them with the bytes.
+
 ## Web file API
 
 - `GET /files/list?path=folder` — immediate directory contents.
@@ -59,6 +98,12 @@ Stale preconditions return `412`; missing mutation preconditions return `428`.
 - `DELETE /files/delete?path=file` — move a file to trash.
 - `POST /files/batch-delete` — body `{"paths":["a.txt","b.txt"]}`. The complete batch is validated and committed atomically; files and metadata are restored if staging or persistence fails.
 - `GET /files/search?q=text` — case-insensitive path search across files and folders; returns `{"files":[ENTRY]}` where each entry is `{name, path, is_directory, version, hash?, size?, modified_at}`, sorted by path. Directories are included so a result can be opened like a normal folder.
+- `GET /files/search?q=text&content=1` — also matches text inside a file. A content match adds `"matched":"content"`. Without `content=1` the document body is never read.
+
+Content extraction covers plain text and source files, `docx`/`pptx`/`xlsx`/`odt`/`odp`/`ods` (the
+document part only), and the text layer of a PDF. Results are cached per version in
+`STATE_DIR/index/`, so an unchanged file is not re-read and an edited one is re-extracted once. Files
+over 2 MB are not indexed, cached text is capped at 256 KB, and one query scans at most 20000 files.
 
 ## Recycle bin
 
@@ -98,11 +143,15 @@ Version history is capped at 100 entries per path (`MAX_VERSIONS_PER_FILE`; `0` 
   "recycled_files": 1,
   "versions": 3,
   "version_bytes": 512,
-  "total_bytes": 1536
+  "total_bytes": 1536,
+  "folders": [
+    {"path": "docs", "bytes": 900, "files": 3}
+  ]
 }
 ```
 
-`total_bytes` includes live file bytes and retained version bytes.
+`total_bytes` includes live file bytes and retained version bytes. `folders` sums live files by
+top-level folder, sorted by bytes and capped at 20 entries; a file at the root is not in any bucket.
 
 ## Activity
 
@@ -130,6 +179,17 @@ Version history is capped at 100 entries per path (`MAX_VERSIONS_PER_FILE`; `0` 
 Tokens contain 32 random bytes encoded URL-safe. Invalid, expired, exhausted, password-mismatched, deleted-file, and unknown shares all return `404`. Prefer the header for passwords because query parameters may appear in logs and browser history.
 
 Password-protected shares are rate limited: after ten wrong passwords a token is blocked for one minute (`429 rate_limited`). Successful downloads reset the counter.
+
+## Change events
+
+`GET /v1/events` opens a Server-Sent Events stream. The server writes `event: change` with the newest
+`change_id` whenever the change log advances, sends `: keepalive` every 20 s, and opens the stream
+with the current id so a client that subscribes after a change it has not fetched still learns about
+it. At most 8 streams are open at once; a ninth gets `503 too_many_streams`.
+
+The id is only a nudge: the client still fetches `/v1/changes` with its own cursor. A missed event
+therefore costs a delayed cycle, never a lost change. Clients that cannot hold a stream keep
+polling; `/api/config` advertises `capabilities.change_events`.
 
 ## Legacy change feed
 

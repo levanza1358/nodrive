@@ -257,6 +257,11 @@ button.activity-item:active { transform: none; }
 .modal input[type="text"] { width: 100%; min-height: 40px; padding: 0 11px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-input); color: var(--text); font-size: 12px; letter-spacing: .1em; transition: border-color .15s var(--ease), background-color .15s var(--ease); }
 .modal input[type="text"]:focus { border-color: var(--danger); background: var(--surface); }
 .modal-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 16px; }
+.folder-pick { margin-top: 9px; }
+.folder-list { display: grid; gap: 2px; max-height: 260px; margin-top: 12px; overflow-y: auto; }
+.folder-option { display: flex; align-items: center; gap: 9px; padding: 7px 8px; border-radius: 8px; color: var(--text); font-size: 12px; cursor: pointer; }
+.folder-option:hover { background: var(--surface-soft); }
+.folder-option input { width: 15px; height: 15px; margin: 0; accent-color: var(--blue); }
 
 @keyframes page-in { from { opacity: 0; } }
 @keyframes rise { from { opacity: 0; transform: translateY(9px); } }

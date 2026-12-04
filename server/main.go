@@ -106,6 +106,12 @@ type metadata struct {
 	Directories map[string]directoryState `json:"directories,omitempty"`
 	Versions    map[string][]versionEntry `json:"versions,omitempty"`
 	Shares      map[string]share          `json:"shares,omitempty"`
+	// Starred is a list of paths the user marked, newest last. It is server state, not synced
+	// content: starring a file on one device must not create a marker file on another.
+	Starred []string `json:"starred,omitempty"`
+	// Comments is per-path notes. Server state like Starred: a comment is a review note on a file,
+	// not content, so it must never sync as a marker file.
+	Comments map[string][]comment `json:"comments,omitempty"`
 	// LoginRateLimit overrides LOGIN_RATE_LIMIT when set. 0 disables the block.
 	LoginRateLimit *int `json:"login_rate_limit,omitempty"`
 }
@@ -126,6 +132,10 @@ type server struct {
 	loginFails               map[string]rateState
 	loginLimit               int
 	shareFails               map[string]shareState
+	// eventsHub pushes a change id to every open /api/v1/events stream. lastEvent is the id already
+	// announced, so a write that does not advance the log costs no broadcast.
+	eventsHub *eventHub
+	lastEvent int64
 }
 
 func isLoopback(host string) bool {
@@ -179,6 +189,10 @@ func main() {
 			s.uploadMu.Lock()
 			s.cleanupUploads(filepath.Join(s.stateDir, "uploads"))
 			s.uploadMu.Unlock()
+			// Both are cache sweeps: they touch only their own directories, never the metadata, so
+			// they must not hold the write lock that every upload waits on.
+			s.cleanupBlocks()
+			s.cleanupIndex()
 		}
 	}()
 	httpServer := &http.Server{
@@ -212,7 +226,7 @@ func newServerWithState(root, state string) (*server, error) {
 	if err := os.MkdirAll(state, 0700); err != nil {
 		return nil, err
 	}
-	s := &server{root: root, stateDir: state, metaPath: filepath.Join(state, "state.json"), maxUpload: defaultMaxUpload, maxVersions: defaultMaxVersionsPerFile, collaboraURL: strings.TrimRight(strings.TrimSpace(os.Getenv("COLLABORA_URL")), "/"), officeTokens: map[string]officeGrant{}, officeLocks: map[string]officeLock{}, loginFails: map[string]rateState{}, loginLimit: defaultLoginLimit, shareFails: map[string]shareState{}}
+	s := &server{root: root, stateDir: state, metaPath: filepath.Join(state, "state.json"), maxUpload: defaultMaxUpload, maxVersions: defaultMaxVersionsPerFile, collaboraURL: strings.TrimRight(strings.TrimSpace(os.Getenv("COLLABORA_URL")), "/"), officeTokens: map[string]officeGrant{}, officeLocks: map[string]officeLock{}, loginFails: map[string]rateState{}, loginLimit: defaultLoginLimit, shareFails: map[string]shareState{}, eventsHub: newEventHub()}
 	if v := os.Getenv("MAX_VERSIONS_PER_FILE"); v != "" {
 		if n, e := strconv.Atoi(v); e == nil && n >= 0 {
 			s.maxVersions = n
@@ -400,6 +414,12 @@ func (s *server) saveMetaUnlocked() error {
 	if e = os.WriteFile(tmp, b, 0600); e == nil {
 		e = os.Rename(tmp, s.metaPath)
 	}
+	// Notify the open event streams only after the change is durable. lastEvent is read under the
+	// same lock the mutation holds, so two writers cannot announce the same id twice.
+	if e == nil && s.meta.NextID != s.lastEvent {
+		s.lastEvent = s.meta.NextID
+		s.eventsHub.broadcast(s.lastEvent)
+	}
 	return e
 }
 
@@ -412,6 +432,7 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/api/v1/meta", s.auth(s.metaEndpoint))
 	m.HandleFunc("/api/v1/manifest", s.auth(s.manifest))
 	m.HandleFunc("/api/v1/changes", s.auth(s.changesV1))
+	m.HandleFunc("/api/v1/events", s.auth(s.events))
 	m.HandleFunc("/api/v1/files/", s.auth(s.v1File))
 	m.HandleFunc("/api/v1/preview/", s.auth(s.previewEndpoint))
 	m.HandleFunc("/api/office/open", s.auth(s.officeOpen))
@@ -419,8 +440,14 @@ func (s *server) routes() http.Handler {
 	m.HandleFunc("/wopi/files", s.wopiFile)
 	m.HandleFunc("/api/v1/uploads", s.auth(s.resumableUpload))
 	m.HandleFunc("/api/v1/uploads/", s.auth(s.resumableUpload))
+	m.HandleFunc("/api/v1/blocks", s.auth(s.blocks))
+	m.HandleFunc("/api/v1/blocks/", s.auth(s.blockRoute))
 	m.HandleFunc("/api/v1/rename", s.auth(s.v1Rename))
 	m.HandleFunc("/api/v1/folders", s.auth(s.v1Folder))
+	m.HandleFunc("/api/v1/starred", s.auth(s.starred))
+	m.HandleFunc("/api/v1/recent", s.auth(s.recent))
+	m.HandleFunc("/api/v1/comments", s.auth(s.comments))
+	m.HandleFunc("/api/v1/comments/", s.auth(s.commentRoute))
 	m.HandleFunc("/api/files/list", s.auth(s.list))
 	m.HandleFunc("/api/files/upload", s.auth(s.upload))
 	m.HandleFunc("/api/files/download", s.auth(s.download))
@@ -589,7 +616,9 @@ func (s *server) config(w http.ResponseWriter, r *http.Request) {
 			"share_links":           true,
 			"batch_delete":          true,
 			"resumable_upload":      true,
+			"delta_upload":          true,
 			"security_settings":     true,
+			"change_events":         true,
 			"office_editor":         validHTTPSOrigin(s.collaboraURL) && validHTTPSOrigin(strings.TrimSpace(os.Getenv("NODRIVE_PUBLIC_URL"))),
 			"spreadsheet_editor":    apps["gridcraft"],
 			"word_processor_editor": apps["wordcraft"],
@@ -2295,7 +2324,7 @@ func (s *server) list(w http.ResponseWriter, r *http.Request) {
 		if st.Deleted || parentDir(path) != strings.Trim(r.URL.Query().Get("path"), "/") && !(rootDir && !strings.Contains(path, "/")) {
 			continue
 		}
-		out = append(out, map[string]any{"name": pathName(path), "path": path, "is_directory": false, "version": st.Version, "etag": quote(st.Version), "hash": st.Hash, "size": st.Size, "modified_at": st.ModifiedAt})
+		out = append(out, map[string]any{"name": pathName(path), "path": path, "is_directory": false, "version": st.Version, "etag": quote(st.Version), "hash": st.Hash, "size": st.Size, "modified_at": st.ModifiedAt, "comments": len(s.meta.Comments[path])})
 	}
 	for path, dir := range s.meta.Directories {
 		if dir.Deleted || parentDir(path) != strings.Trim(r.URL.Query().Get("path"), "/") && !(rootDir && !strings.Contains(path, "/")) {
@@ -3174,6 +3203,7 @@ func (s *server) purgeSubtreeUnlocked(root string) {
 		for _, v := range s.meta.Versions[path] {
 			_ = os.Remove(filepath.Join(s.stateDir, "versions", v.Blob))
 		}
+		s.dropIndex(path)
 		delete(s.meta.Versions, path)
 		st.Recycled = false
 		st.Explicit = false
@@ -3184,6 +3214,9 @@ func (s *server) purgeSubtreeUnlocked(root string) {
 			delete(s.meta.Shares, token)
 		}
 	}
+	// Comments go when the bytes go, not when the file is trashed: the trash can still restore it.
+	s.dropCommentsUnlocked(root)
+	s.dropIndex(root)
 	for path, dir := range s.meta.Directories {
 		if dir.Deleted && dir.Recycled && subtreeOf(path, root) {
 			dir.Recycled = false
@@ -3453,33 +3486,84 @@ func (s *server) search(w http.ResponseWriter, r *http.Request) {
 		errorJSON(w, 400, "invalid_query", "q required")
 		return
 	}
+	// content=1 also matches text inside the file. That reads (or re-reads) one document per live
+	// file, so it is opt-in rather than the default for a name search.
+	content := r.URL.Query().Get("content") == "1"
 	s.mu.Lock()
 	out := []map[string]any{}
 	for p, st := range s.meta.Files {
-		if !st.Deleted && strings.Contains(strings.ToLower(p), q) {
-			out = append(out, map[string]any{
-				"name":         path.Base(p),
-				"path":         p,
-				"is_directory": false,
-				"version":      st.Version,
-				"hash":         st.Hash,
-				"size":         st.Size,
-				"modified_at":  st.ModifiedAt,
-			})
+		if st.Deleted || !strings.Contains(strings.ToLower(p), q) {
+			continue
+		}
+		out = append(out, map[string]any{
+			"name":         path.Base(p),
+			"path":         p,
+			"is_directory": false,
+			"version":      st.Version,
+			"hash":         st.Hash,
+			"size":         st.Size,
+			"modified_at":  st.ModifiedAt,
+		})
+	}
+	matched := map[string]bool{}
+	for _, item := range out {
+		matched[item["path"].(string)] = true
+	}
+	// A content hit is computed from a snapshot so the extraction does not run under the lock: a
+	// deep search can take a second and would otherwise block every upload on the server.
+	candidates := []struct{ path, version string }{}
+	if content {
+		scanned := 0
+		for p, st := range s.meta.Files {
+			if st.Deleted || matched[p] {
+				continue
+			}
+			if scanned >= searchMaxScan {
+				break
+			}
+			scanned++
+			candidates = append(candidates, struct{ path, version string }{p, st.Version})
 		}
 	}
+	// The folder hits are taken now too: the lock is released below so the extraction can run in the
+	// open, and reading the map afterwards would race a concurrent upload.
+	folders := []map[string]any{}
 	for p, st := range s.meta.Directories {
-		if !st.Deleted && strings.Contains(strings.ToLower(p), q) {
-			out = append(out, map[string]any{
-				"name":         path.Base(p),
-				"path":         p,
-				"is_directory": true,
-				"version":      st.Version,
-				"modified_at":  st.ModifiedAt,
-			})
+		if st.Deleted || !strings.Contains(strings.ToLower(p), q) {
+			continue
 		}
+		folders = append(folders, map[string]any{
+			"name":         path.Base(p),
+			"path":         p,
+			"is_directory": true,
+			"version":      st.Version,
+			"modified_at":  st.ModifiedAt,
+		})
 	}
 	s.mu.Unlock()
+	for _, c := range candidates {
+		text := s.contentText(c.path, c.version)
+		if text == "" || !strings.Contains(strings.ToLower(text), q) {
+			continue
+		}
+		s.mu.Lock()
+		st, ok := s.meta.Files[c.path]
+		s.mu.Unlock()
+		if !ok || st.Deleted {
+			continue
+		}
+		out = append(out, map[string]any{
+			"name":         path.Base(c.path),
+			"path":         c.path,
+			"is_directory": false,
+			"version":      st.Version,
+			"hash":         st.Hash,
+			"size":         st.Size,
+			"modified_at":  st.ModifiedAt,
+			"matched":      "content",
+		})
+	}
+	out = append(out, folders...)
 	sort.Slice(out, func(i, j int) bool { return out[i]["path"].(string) < out[j]["path"].(string) })
 	writeJSON(w, 200, map[string]any{"files": out})
 }
@@ -3506,8 +3590,51 @@ func (s *server) storageStats(w http.ResponseWriter, r *http.Request) {
 			versionBytes += v.Size
 		}
 	}
+	// Per-folder totals answer "what is eating the disk", which a single grand total cannot. Only
+	// live files count: trash and versions are reported separately, so a folder's number always
+	// matches what the file list shows for it.
+	folders := map[string]*storageFolder{}
+	for p, st := range s.meta.Files {
+		if st.Deleted {
+			continue
+		}
+		name := ""
+		if i := strings.IndexByte(p, '/'); i >= 0 {
+			name = p[:i]
+		}
+		bucket, ok := folders[name]
+		if !ok {
+			bucket = &storageFolder{Path: name}
+			folders[name] = bucket
+		}
+		bucket.Bytes += st.Size
+		bucket.Files++
+	}
 	s.mu.Unlock()
-	writeJSON(w, 200, map[string]any{"live_files": liveFiles, "live_bytes": liveBytes, "recycled_files": recycledFiles, "versions": versions, "version_bytes": versionBytes, "total_bytes": liveBytes + versionBytes})
+	// Largest first, and bounded: the dashboard shows a handful, and a server with thousands of
+	// top-level folders must not answer with a body nobody can use.
+	list := make([]storageFolder, 0, len(folders))
+	for _, bucket := range folders {
+		list = append(list, *bucket)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if list[i].Bytes != list[j].Bytes {
+			return list[i].Bytes > list[j].Bytes
+		}
+		return list[i].Path < list[j].Path
+	})
+	if len(list) > 20 {
+		list = list[:20]
+	}
+	writeJSON(w, 200, map[string]any{"live_files": liveFiles, "live_bytes": liveBytes, "recycled_files": recycledFiles, "versions": versions, "version_bytes": versionBytes, "total_bytes": liveBytes + versionBytes, "folders": list})
+}
+
+// storageFolder is one top-level folder's share of the live bytes. Path is empty for files at the
+// root of the data directory.
+type storageFolder struct {
+	Path  string `json:"path"`
+	Bytes int64  `json:"bytes"`
+	Files int    `json:"files"`
 }
 
 func (s *server) activity(w http.ResponseWriter, r *http.Request) {

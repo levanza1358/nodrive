@@ -10,11 +10,16 @@
 
 `DATA_DIR` contains current logical files and directories. A separate `STATE_DIR` contains:
 
-- `state.json`: signing secret, monotonically increasing change ID, file and directory states/tombstones, version index, shares, and change log.
+- `state.json`: signing secret, monotonically increasing change ID, file and directory states/tombstones, version index, shares, starred paths, per-path comments, and change log.
 - `versions/`: immutable archived file content, pruned to `MAX_VERSIONS_PER_FILE` per path (default 100).
 - `uploads/`: temporary resumable-upload sessions, automatically expired after 24 hours.
+- `blocks/`: open delta-upload sessions, each a JSON file naming a path, size, whole-file hash, and block list; expired after 24 hours.
+- `blockstore/`: content-addressed 4 MiB blocks (filename is the SHA-256), pruned at 30 days. A cache, not state: an unreferenced block costs bandwidth to resend, never data.
+- `index/`: extracted text cached per file version, keyed by a hash of the path and stamped with the version. Pruned at 30 days; a stale entry is simply re-extracted.
 
 File content is stored by logical path, not content-addressed. Metadata is JSON, not SQLite.
+`state.json` is re-marshalled under the write lock on every mutation, so everything added to it
+(starred paths, comments) is explicitly bounded.
 
 ## Static web serving
 
@@ -33,6 +38,17 @@ Protocol v1 exposes a manifest containing file and directory states. Mutations u
 - `/v1/changes` reports `oldest_change_id` and `truncated`; a client whose cursor is older than the retained log, or ahead of the server (restore from an older backup), rebuilds from the manifest instead of advancing a cursor over unseen changes.
 
 The Tauri worker compares the current local scan, remote manifest, and persisted baseline. SHA-256 verifies file content. Concurrent changes resolve by write time: the later write is the current version. Partial downloads use stable `.nodrive-part` files; resumable uploads use server sessions. Older servers remain compatible through raw file PUT fallback. The worker stores a checkpoint (`{at, change_id, full}`) with the baseline, shown in the UI as `Synced to change N · <time>`, and persists activity history to `profiles/<hash>/history.json`.
+
+A change reaches a client two ways. `GET /api/v1/events` is a Server-Sent Events stream that
+announces the newest change ID whenever the log advances (keepalive comment every 20 s, at most 8
+subscribers); the client's event thread sets the same dirty flag the folder watcher uses, so the
+worker wakes immediately. While the stream is up the fallback poll runs at 30 s instead of 5 s. The
+poll remains the whole mechanism for an older server or a proxy that buffers the stream.
+
+Large uploads are block-based. Files at or above 8 MiB are cut into 4 MiB blocks, the client asks
+`POST /api/v1/blocks` which of its block hashes the server lacks, and only those are sent before a
+commit that proves the whole-file hash. The commit goes through the same conditional path as a raw
+PUT, so the precondition, archiving, and version semantics are unchanged.
 
 ## Recovery features
 

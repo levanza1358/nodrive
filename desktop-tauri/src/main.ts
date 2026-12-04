@@ -30,6 +30,7 @@ type Settings = {
   exclude_patterns: string[];
   bandwidth_limit_kib: number;
   schedule_interval_minutes: number;
+  transfer_parallelism: number;
 };
 
 type Checkpoint = {
@@ -137,8 +138,8 @@ root.innerHTML = `
         <header class="page-header compact"><div><h1>Settings</h1><p class="subtitle">Server, local folder, and app behavior.</p></div></header>
         <form id="settingsForm" class="settings-layout">
           <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><div><h2>Server connection</h2><p>Credentials are securely stored in <span id="secretStoreHint">this computer's credential store</span>.</p></div></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS is required except for localhost development servers.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to use the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise the server is checked at this interval while resumed; local edits sync as soon as they settle.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><button id="pickFoldersButton" type="button" class="button secondary folder-pick">Choose folders from the server…</button><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise the server is checked at this interval while resumed; local edits sync as soon as they settle.</p><label for="transferParallelism">Simultaneous transfers</label><input id="transferParallelism" type="number" min="1" max="8" step="1" value="4"><p class="field-help">How many files move at once. 4 suits most links; use 1 on a very slow or metered connection.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
           <section class="panel settings-card release-card"><div class="section-title"><span>${icon("info")}</span><div><h2>Release notes</h2><p>What changed in each version.</p></div></div><div id="releaseList" class="release-list"><p class="field-help">Loading release notes…</p></div><p class="field-help">Notes come from the release feed, so they need a working connection to git.miraya.my.id.</p></section>
           <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><div><h2>Reset client data</h2><p>Return this app to its factory state.</p></div></div><p class="field-help">Removes the saved server, password, sync baselines, and logs from this computer, and turns off <span id="autostartResetHint">start at login</span>. Files already synchronized are <strong>not</strong> deleted: they stay on this PC and on the server. After a reset you link a new empty folder.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
           <div class="save-bar" id="saveBar" data-dirty="false"><div><strong id="saveTitle">Unsaved changes</strong><span id="saveHint">Save to restart sync with the new configuration.</span></div><button id="saveButton" type="submit" class="button primary">Save settings</button></div>
@@ -165,6 +166,17 @@ root.innerHTML = `
     </form>
   </section>
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <div id="folderBackdrop" class="modal-backdrop hidden">
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="folderTitle" aria-describedby="folderHelp">
+      <h2 id="folderTitle">Folders to sync</h2>
+      <p id="folderHelp" class="field-help">Everything is synced when nothing is ticked. Ticking a folder limits this computer to those folders; paths you untick are never transferred or deleted here.</p>
+      <div id="folderList" class="folder-list" role="group" aria-labelledby="folderTitle"></div>
+      <div class="modal-actions">
+        <button id="folderCancel" type="button" class="button secondary">Cancel</button>
+        <button id="folderAccept" type="button" class="button primary">Use these folders</button>
+      </div>
+    </div>
+  </div>
   <div id="confirmBackdrop" class="modal-backdrop hidden">
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="confirmTitle" aria-describedby="confirmBody">
       <h2 id="confirmTitle">Reset NoDrive to factory settings?</h2>
@@ -333,6 +345,7 @@ function fillSettings(settings: Settings) {
   element<HTMLTextAreaElement>("excludePatterns").value = settings.exclude_patterns.join("\n");
   element<HTMLInputElement>("bandwidthLimit").value = String(settings.bandwidth_limit_kib);
   element<HTMLInputElement>("scheduleInterval").value = String(settings.schedule_interval_minutes);
+  element<HTMLInputElement>("transferParallelism").value = String(settings.transfer_parallelism);
   element<HTMLInputElement>("password").value = "";
   setDirty(false);
 }
@@ -499,6 +512,7 @@ async function saveSettings(event: SubmitEvent) {
       excludePatterns: listValue("excludePatterns"),
       bandwidthLimitKib: Number(element<HTMLInputElement>("bandwidthLimit").value),
       scheduleIntervalMinutes: Number(element<HTMLInputElement>("scheduleInterval").value),
+      transferParallelism: Number(element<HTMLInputElement>("transferParallelism").value),
     });
     render(value);
     void refreshStamp(value.settings.server_url);
@@ -550,6 +564,51 @@ element("setupShowPassword").addEventListener("click", () => {
 });
 element("retryButton").addEventListener("click", retrySync);
 element("activityRetryButton").addEventListener("click", retrySync);
+// pickFolders asks the server which top-level folders exist and writes the ticks into Include
+// roots. Typing paths stays possible; this only removes the need to remember their spelling.
+function openFolderPicker() {
+  const list = element("folderList");
+  const url = element<HTMLInputElement>("serverUrl").value.trim();
+  list.innerHTML = `<p class="field-help">Loading folders from ${url ? "the server" : "the server — enter its address first"}…</p>`;
+  element("folderBackdrop").classList.remove("hidden");
+  element("folderCancel").focus();
+  void run(async () => {
+    const folders = await invoke<string[]>("server_folders", {
+      serverUrl: url,
+      password: element<HTMLInputElement>("password").value,
+    });
+    const chosen = new Set(listValue("includeRoots").map((x) => x.toLowerCase()));
+    if (!folders.length) {
+      list.innerHTML = `<p class="field-help">The server has no folders yet. Everything new will be synced.</p>`;
+      return;
+    }
+    list.innerHTML = folders
+      .map((name) => `<label class="folder-option"><input type="checkbox" value="${escapeHtml(name)}"${chosen.has(name.toLowerCase()) ? " checked" : ""}><span>${escapeHtml(name)}</span></label>`)
+      .join("");
+  }, "Could not load the server folders");
+}
+
+function applyFolderChoice() {
+  const roots = [...element("folderList").querySelectorAll<HTMLInputElement>("input[type=checkbox]")]
+    .filter((box) => box.checked)
+    .map((box) => box.value);
+  element<HTMLTextAreaElement>("includeRoots").value = roots.join("\n");
+  setDirty(true);
+  closeFolderPicker();
+}
+
+function closeFolderPicker() {
+  element("folderBackdrop").classList.add("hidden");
+  element("pickFoldersButton").focus();
+}
+
+element("pickFoldersButton").addEventListener("click", openFolderPicker);
+element("folderCancel").addEventListener("click", closeFolderPicker);
+element("folderAccept").addEventListener("click", applyFolderChoice);
+element("folderBackdrop").addEventListener("click", (event) => {
+  if (event.target === element("folderBackdrop")) closeFolderPicker();
+});
+
 element("clearActivityButton").addEventListener("click", clearActivity);
 element("resetClientButton").addEventListener("click", resetClient);
 element("confirmCancel").addEventListener("click", () => closeConfirm(false));

@@ -31,6 +31,11 @@ pub struct Settings {
     pub bandwidth_limit_kib: u64,
     #[serde(default, alias = "ScheduleIntervalMinutes")]
     pub schedule_interval_minutes: u64,
+    // transfer_parallelism is how many files download at once on a pass that pulls many. 0 or 1
+    // means one at a time. It is clamped to TRANSFER_MAX so a mistyped value cannot open a hundred
+    // sockets against a personal server.
+    #[serde(default = "default_parallelism", alias = "TransferParallelism")]
+    pub transfer_parallelism: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -248,7 +253,7 @@ fn status_message(code: u16) -> String {
         _ => "Server rejected the request.".into(),
     }
 }
-fn login(client: &Client, server_url: &str, password: &str) -> Result<String, String> {
+pub fn login(client: &Client, server_url: &str, password: &str) -> Result<String, String> {
     let resp = client
         .post(endpoint(server_url, "api/login"))
         .json(&serde_json::json!({"password": password}))
@@ -300,6 +305,12 @@ struct UploadSession {
     #[serde(default)]
     offset: u64,
 }
+#[derive(Deserialize)]
+struct BlockSession {
+    id: String,
+    #[serde(default)]
+    missing: Vec<usize>,
+}
 
 pub struct Runtime {
     pub snapshot: Snapshot,
@@ -311,6 +322,9 @@ pub struct Runtime {
     // busy is true while a reconcile cycle runs, so the watcher can defer its wake-up instead of
     // queueing a redundant cycle for its own downloads.
     pub busy: bool,
+    // streaming is true while the event stream is connected. The worker then polls on the slow
+    // interval, because an event already wakes it for every server change.
+    pub streaming: bool,
 }
 
 pub type Shared = Arc<Mutex<Runtime>>;
@@ -319,6 +333,13 @@ pub type Shared = Arc<Mutex<Runtime>>;
 // is the one thing setup must ask for.
 fn default_server() -> String {
     String::new()
+}
+// TRANSFER_MAX bounds concurrent transfers. Past a handful the limit is the server and the link, not
+// the client, and every extra worker only costs memory.
+const TRANSFER_MAX: u64 = 8;
+
+fn default_parallelism() -> u64 {
+    4
 }
 fn default_folder() -> String {
     dirs::home_dir()
@@ -368,6 +389,7 @@ pub fn defaults() -> Settings {
         exclude_patterns: vec![],
         bandwidth_limit_kib: 0,
         schedule_interval_minutes: 0,
+        transfer_parallelism: default_parallelism(),
     }
 }
 
@@ -501,6 +523,7 @@ pub fn load() -> Runtime {
         generation: 0,
         fs_dirty: false,
         busy: false,
+        streaming: false,
     }
 }
 
@@ -1470,7 +1493,7 @@ fn validate_rule(value: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn endpoint(base: &str, path: &str) -> String {
+pub fn endpoint(base: &str, path: &str) -> String {
     format!(
         "{}/{}",
         base.trim_end_matches('/'),
@@ -1560,6 +1583,40 @@ pub fn server_version(server_url: &str) -> Option<String> {
     Some(config.version).filter(|v| !v.is_empty())
 }
 
+// server_folders lists the top-level folders the server holds, so the settings screen can offer
+// them with a checkbox instead of asking the user to type relative paths from memory. A folder is
+// reported once even when it contains thousands of files: only the first segment is kept.
+pub fn server_folders(server_url: &str, password: &str) -> Result<Vec<String>, String> {
+    let client = Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let token = login(&client, server_url, password)?;
+    let manifest = client
+        .get(endpoint(server_url, "api/v1/manifest"))
+        .header(AUTHORIZATION, format!("Bearer {token}"))
+        .send()
+        .map_err(net_error)?
+        .error_for_status()
+        .map_err(http_error)?
+        .json::<Manifest>()
+        .map_err(body_error)?;
+    let mut roots: BTreeMap<String, ()> = BTreeMap::new();
+    for path in manifest
+        .files
+        .keys()
+        .chain(manifest.directories.keys())
+    {
+        if let Some(i) = path.find('/') {
+            let name = &path[..i];
+            if !name.is_empty() {
+                roots.insert(name.to_string(), ());
+            }
+        }
+    }
+    Ok(roots.into_keys().collect())
+}
+
 pub fn test_url(server_url: &str, password: &str) -> Result<(), String> {
     let settings = Settings {
         server_url: server_url.trim_end_matches('/').to_string(),
@@ -1569,6 +1626,7 @@ pub fn test_url(server_url: &str, password: &str) -> Result<(), String> {
         exclude_patterns: vec![],
         bandwidth_limit_kib: 0,
         schedule_interval_minutes: 0,
+        transfer_parallelism: default_parallelism(),
     };
     validate(&settings)?;
     let client = Client::builder()
@@ -1747,21 +1805,58 @@ fn full_reconcile(
     // server instead of uploading placeholders or deleting what it has never seen.
     let first_bind = state.baseline.is_empty();
     if first_bind {
-        for (key, (path, entry)) in &remote {
-            if entry.deleted || scan.files.contains_key(key) {
-                continue;
+        // A fresh instance has everything to pull and nothing to compare, so this is the one pass
+        // where parallelism pays for itself: with four workers a folder of many files arrives in
+        // the time the largest one takes, not the sum of all of them.
+        let jobs: Vec<(String, String, Remote)> = remote
+            .iter()
+            .filter(|(key, (_, entry))| !entry.deleted && !scan.files.contains_key(*key))
+            .map(|(key, (path, entry))| (key.clone(), path.clone(), entry.clone()))
+            .collect();
+        let outcomes = fetch_many(jobs, settings.transfer_parallelism, |(key, path, entry)| {
+            fetch_to_disk(
+                client,
+                auth,
+                settings,
+                root,
+                &path,
+                &entry,
+                state.baseline.get(&key),
+                shared,
+                app,
+                &limiter,
+            )
+        });
+        let mut pulled = 0usize;
+        for ((key, path, entry), outcome) in outcomes {
+            pulled += 1;
+            match outcome {
+                Ok(DownloadOutcome::Installed) => {
+                    state.baseline.insert(
+                        key.clone(),
+                        Baseline {
+                            hash: entry.hash.clone(),
+                            version: entry.version.clone(),
+                            path,
+                        },
+                    );
+                    state.failed_downloads.remove(&key);
+                }
+                Ok(DownloadOutcome::Skipped) => {}
+                // One unreadable file must not strand the rest of a fresh install: remember the
+                // path, retry it next cycle, and keep its server copy untouched until it lands.
+                Err(error) => {
+                    log_line("Warning", "Download", &key, format!("First sync failed: {error}"));
+                    state.failed_downloads.insert(key);
+                }
             }
-            // One unreadable file must not strand the rest of a fresh install: remember the path,
-            // retry it next cycle, and keep its server copy untouched until it lands.
-            if let Err(error) = download(
-                client, auth, settings, root, path, entry, &mut state, key, shared, app, &limiter,
-            ) {
-                log_line("Warning", "Download", path, format!("First sync failed: {error}"));
-                state.failed_downloads.insert(key.clone());
-                continue;
+            // Persist periodically rather than per file: a long first bind would otherwise rewrite
+            // the state file thousands of times, while a crash still resumes most of the way in.
+            if pulled % 25 == 0 {
+                save_state(settings, &state)?;
             }
-            save_state(settings, &state)?;
         }
+        save_state(settings, &state)?;
         // The listing above was taken before those files landed. Reconciling against it reported
         // every fresh download as missing locally, which the delete arm read as "the user removed
         // it" and mirrored to the server: on 2026-12-04 one re-bind tombstoned 23 files this way
@@ -2809,7 +2904,7 @@ fn upload(
     // The file can vanish between the scan and this upload (a save, a rename, or the editor
     // swapping its temp file), or be held open by the app editing it. Neither is a sync failure:
     // report the one path and retry on a later cycle, so the rest of the cycle still runs.
-    let file = match fs::File::open(&path) {
+    let mut file = match fs::File::open(&path) {
         Ok(file) => file,
         Err(error) if is_transient_io_error(&error) => {
             push(
@@ -2851,6 +2946,49 @@ fn upload(
         );
         push(shared, app, "Info", "Upload", p, "Uploaded");
         return Ok(());
+    }
+    // A large file goes up as blocks, so editing one page of it costs one block instead of the whole
+    // file. Unsupported means the server does not know that endpoint; the resumable path below covers
+    // it, and the file is reopened because the block path read it whole.
+    if size >= DELTA_MIN {
+        match upload_delta(c, a, s, &path, p, h, size, v, shared, app, limiter)? {
+            DeltaOutcome::Uploaded(uploaded) => {
+                let stored = server_path(&uploaded.path, p);
+                if !uploaded.hash.eq_ignore_ascii_case(h) {
+                    st.baseline.insert(
+                        k.into(),
+                        Baseline {
+                            hash: uploaded.hash,
+                            version: uploaded.version,
+                            path: stored,
+                        },
+                    );
+                    push(
+                        shared,
+                        app,
+                        "Warning",
+                        "Upload",
+                        p,
+                        "File changed while uploading; retrying next cycle",
+                    );
+                    return Ok(());
+                }
+                st.baseline.insert(
+                    k.into(),
+                    Baseline {
+                        hash: uploaded.hash,
+                        version: uploaded.version,
+                        path: stored,
+                    },
+                );
+                push(shared, app, "Info", "Upload", p, "Uploaded");
+                return Ok(());
+            }
+            DeltaOutcome::Changed => return Ok(()),
+            DeltaOutcome::Unsupported => {
+                file = fs::File::open(&path).map_err(|e| e.to_string())?;
+            }
+        }
     }
     let response = c
         .post(endpoint(&s.server_url, "api/v1/uploads"))
@@ -2938,6 +3076,152 @@ fn server_path(reported: &str, local: &str) -> String {
     } else {
         reported.to_string()
     }
+}
+
+// DELTA_MIN is the size above which blocks beat a whole-file upload. Below it the bookkeeping costs
+// more than the bytes saved.
+const DELTA_MIN: u64 = 8 << 20;
+
+// DELTA_BLOCK mirrors the server's block size. The client must cut the file the same way or no
+// block ever matches what the server already holds.
+const DELTA_BLOCK: u64 = 4 << 20;
+
+// upload_delta sends a large file as content-addressed blocks. Its three outcomes are the three
+// things the caller must tell apart: the file went up, the file changed underneath, or the server
+// predates delta upload.
+enum DeltaOutcome {
+    Uploaded(Upload),
+    Changed,
+    Unsupported,
+}
+
+fn upload_delta(
+    c: &Client,
+    a: &str,
+    s: &Settings,
+    path: &Path,
+    p: &str,
+    whole_hash: &str,
+    size: u64,
+    version: Option<&str>,
+    shared: &Shared,
+    app: &AppHandle,
+    limiter: &Arc<BandwidthLimiter>,
+) -> Result<DeltaOutcome, String> {
+    // Read the file once: the same bytes feed both the per-block digests and the upload, and a file
+    // that changes underneath would otherwise be described by hashes it no longer has.
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if is_transient_io_error(&error) => {
+            push(
+                shared,
+                app,
+                "Warning",
+                "Upload",
+                p,
+                format!("File is temporarily unavailable; retrying next cycle: {error}"),
+            );
+            return Ok(DeltaOutcome::Changed);
+        }
+        Err(error) => return Err(error.to_string()),
+    };
+    if bytes.len() as u64 != size {
+        // The file grew or shrank since the scan. Say so and let the next cycle describe it afresh.
+        push(
+            shared,
+            app,
+            "Warning",
+            "Upload",
+            p,
+            "File changed while uploading; retrying next cycle",
+        );
+        return Ok(DeltaOutcome::Changed);
+    }
+    let mut hashes = Vec::with_capacity(block_count(size) as usize);
+    for chunk in bytes.chunks(DELTA_BLOCK as usize) {
+        let mut h = Sha256::new();
+        h.update(chunk);
+        hashes.push(hex::encode(h.finalize()));
+    }
+    let opened = c
+        .post(endpoint(&s.server_url, "api/v1/blocks"))
+        .header(AUTHORIZATION, a)
+        .json(&serde_json::json!({
+            "path": p, "size": size, "hash": whole_hash, "blocks": hashes,
+        }))
+        .send()
+        .map_err(net_error)?;
+    if opened.status().as_u16() == 404 {
+        return Ok(DeltaOutcome::Unsupported);
+    }
+    let session = opened
+        .error_for_status()
+        .map_err(http_error)?
+        .json::<BlockSession>()
+        .map_err(body_error)?;
+    let id = url::form_urlencoded::byte_serialize(session.id.as_bytes()).collect::<String>();
+    let mut reporter = Reporter::new(shared, app, "Upload", p, size, Some(size));
+    // Only the blocks the server lacks are sent: that is the whole point, and it is why a one-page
+    // edit of a large document costs one block.
+    let mut sent = 0u64;
+    for &index in &session.missing {
+        let start = index as u64 * DELTA_BLOCK;
+        let end = (start + DELTA_BLOCK).min(size);
+        let chunk = bytes[start as usize..end as usize].to_vec();
+        let n = chunk.len();
+        limiter.consume(n);
+        c.put(endpoint(
+            &s.server_url,
+            &format!("api/v1/blocks/{id}/{index}"),
+        ))
+        .header(AUTHORIZATION, a)
+        .body(chunk)
+        .send()
+        .map_err(net_error)?
+        .error_for_status()
+        .map_err(http_error)?;
+        reporter.advance(n);
+        sent += n as u64;
+    }
+    let mut commit = c
+        .post(endpoint(&s.server_url, &format!("api/v1/blocks/{id}/commit")))
+        .header(AUTHORIZATION, a);
+    commit = if let Some(version) = version {
+        commit.header(IF_MATCH, format!("\"{version}\""))
+    } else {
+        commit.header(IF_NONE_MATCH, "*")
+    };
+    let response = commit.send().map_err(net_error)?;
+    if response.status().as_u16() == 412 {
+        // Someone else wrote the path first. Reporting the failure keeps the caller's retry honest:
+        // it re-reads the remote version and comes back with the right precondition.
+        return Err(status_message(response.status().as_u16()));
+    }
+    let uploaded = response
+        .error_for_status()
+        .map_err(http_error)?
+        .json::<Upload>()
+        .map_err(body_error)?;
+    // The server may have needed no block at all; saying "uploaded" would hide that the file was
+    // already there, so the activity line reports what actually moved.
+    push(
+        shared,
+        app,
+        "Info",
+        "Upload",
+        p,
+        if sent == 0 {
+            "Uploaded (no new blocks)"
+        } else {
+            "Uploaded"
+        },
+    );
+    Ok(DeltaOutcome::Uploaded(uploaded))
+}
+
+// block_count mirrors the server's arithmetic so the hash list has exactly one entry per block.
+fn block_count(size: u64) -> u64 {
+    size.div_ceil(DELTA_BLOCK)
 }
 
 fn upload_legacy(
@@ -3046,6 +3330,49 @@ fn same_bytes(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a.eq_ignore_ascii_case(&b),
         _ => false,
     }
+}
+
+// fetch_many pulls a batch of paths with a bounded number of workers. The transfer itself touches no
+// shared state, so the workers cannot race each other; the caller applies the results and saves the
+// baseline from one thread. `pull` runs a single path and reports the baseline it installed.
+//
+// A side effect worth knowing: one slow file no longer holds up the rest of a first bind, which is
+// what makes a large fresh sync feel like a copy instead of a crawl.
+fn fetch_many<T, F>(jobs: Vec<T>, workers: u64, pull: F) -> Vec<(T, Result<DownloadOutcome, String>)>
+where
+    T: Clone + Send,
+    F: Fn(T) -> Result<DownloadOutcome, String> + Sync,
+{
+    let workers = workers.clamp(1, TRANSFER_MAX) as usize;
+    if workers == 1 || jobs.len() <= 1 {
+        return jobs.into_iter().map(|job| {
+            let outcome = pull(job.clone());
+            (job, outcome)
+        }).collect();
+    }
+    let queue = Arc::new(Mutex::new(jobs.into_iter()));
+    let collected: Arc<Mutex<Vec<(T, Result<DownloadOutcome, String>)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let pull = &pull;
+    thread::scope(|scope| {
+        for _ in 0..workers {
+            let queue = Arc::clone(&queue);
+            let collected = Arc::clone(&collected);
+            scope.spawn(move || loop {
+                let next = queue.lock().ok().and_then(|mut q| q.next());
+                let Some(job) = next else { break };
+                let outcome = pull(job.clone());
+                if let Ok(mut done) = collected.lock() {
+                    done.push((job, outcome));
+                }
+            });
+        }
+    });
+    // Results arrive in whatever order the workers finish. The caller applies them by path, so the
+    // order carries no meaning; only the count and the per-path outcome do.
+    Arc::try_unwrap(collected)
+        .map(|m| m.into_inner().unwrap_or_default())
+        .unwrap_or_default()
 }
 
 // Parts and backups are this app's own names, so none may stay next to the user's files: a failed
@@ -3167,6 +3494,16 @@ fn install_file(part: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
+// DownloadOutcome says whether the bytes for a path are now on disk. A skipped path changed under
+// the transfer (a newer local edit, a stale manifest) and is retried on a later cycle.
+#[derive(Clone, Copy, PartialEq)]
+enum DownloadOutcome {
+    Installed,
+    Skipped,
+}
+
+// download is fetch_to_disk plus the bookkeeping the cycle needs. Splitting them lets several files
+// download at once: the transfer needs no state, and the baseline stays written by one thread.
 fn download(
     c: &Client,
     a: &str,
@@ -3180,6 +3517,34 @@ fn download(
     app: &AppHandle,
     limiter: &Arc<BandwidthLimiter>,
 ) -> Result<(), String> {
+    let baseline = st.baseline.get(k).cloned();
+    let outcome = fetch_to_disk(c, a, s, root, p, r, baseline.as_ref(), shared, app, limiter)?;
+    if outcome == DownloadOutcome::Installed {
+        st.baseline.insert(
+            k.into(),
+            Baseline {
+                hash: r.hash.clone(),
+                version: r.version.clone(),
+                path: p.into(),
+            },
+        );
+        st.failed_downloads.remove(k);
+    }
+    Ok(())
+}
+
+fn fetch_to_disk(
+    c: &Client,
+    a: &str,
+    s: &Settings,
+    root: &Path,
+    p: &str,
+    r: &Remote,
+    baseline: Option<&Baseline>,
+    shared: &Shared,
+    app: &AppHandle,
+    limiter: &Arc<BandwidthLimiter>,
+) -> Result<DownloadOutcome, String> {
     let target = safe(root, p)?;
     fs::create_dir_all(target.parent().unwrap()).map_err(|e| e.to_string())?;
     let part = part_path(&target);
@@ -3195,10 +3560,10 @@ fn download(
     if offset > 0 && offset == r.size.max(0) as u64 {
         // The local file changed since the last sync and is newer than this version: that edit is
         // the later write, so the finished part is stale litter rather than a replacement.
-        if local_differs_from_baseline(root, p, st.baseline.get(k))? && !incoming_wins(root, p, r) {
+        if local_differs_from_baseline(root, p, baseline)? && !incoming_wins(root, p, r) {
             let _ = fs::remove_file(&part);
             log_line("Info", "Download", p, "Kept the newer local copy");
-            return Ok(());
+            return Ok(DownloadOutcome::Skipped);
         }
         if let Err(e) = install_file(&part, &target) {
             push(
@@ -3209,19 +3574,10 @@ fn download(
                 p,
                 format!("Cannot write file (is it open?): {e}"),
             );
-            return Ok(());
+            return Ok(DownloadOutcome::Skipped);
         }
-        st.baseline.insert(
-            k.into(),
-            Baseline {
-                hash: r.hash.clone(),
-                version: r.version.clone(),
-                path: p.into(),
-            },
-        );
         push(shared, app, "Info", "Download", p, "Downloaded");
-        st.failed_downloads.remove(k);
-        return Ok(());
+        return Ok(DownloadOutcome::Installed);
     }
     let mut request = c
         .get(file_endpoint(&s.server_url, p))
@@ -3240,7 +3596,7 @@ fn download(
     let code = response.status().as_u16();
     if code == 412 || code == 404 {
         push(shared, app, "Warning", "Download", p, "Skipped stale download");
-        return Ok(());
+        return Ok(DownloadOutcome::Skipped);
     }
     response = response.error_for_status().map_err(|e| e.to_string())?;
     if !etag_matches_version(
@@ -3251,7 +3607,7 @@ fn download(
         // already outdated. Retrying immediately can race forever on a file that keeps changing;
         // skip the path and let a later cycle pick up the settled version.
         push(shared, app, "Warning", "Download", p, "File changed on the server; retrying next cycle");
-        return Ok(());
+        return Ok(DownloadOutcome::Skipped);
     }
     let total = if r.size >= 0 {
         Some(r.size as u64)
@@ -3280,20 +3636,20 @@ fn download(
     if !complete {
         let _ = fs::remove_file(&part);
         push(shared, app, "Warning", "Download", p, "Transfer was incomplete; retrying next cycle");
-        return Ok(());
+        return Ok(DownloadOutcome::Skipped);
     }
     let actual = hash(&part).map_err(|e| e.to_string())?;
     if !actual.eq_ignore_ascii_case(&r.hash) {
         let _ = fs::remove_file(&part);
         push(shared, app, "Warning", "Download", p, "Downloaded bytes did not match; retrying next cycle");
-        return Ok(());
+        return Ok(DownloadOutcome::Skipped);
     }
     // An edit may have landed while the transfer ran. Re-check right before replacing the file so a
     // newer local write is not overwritten by bytes that are already out of date.
-    if local_differs_from_baseline(root, p, st.baseline.get(k))? && !incoming_wins(root, p, r) {
+    if local_differs_from_baseline(root, p, baseline)? && !incoming_wins(root, p, r) {
         let _ = fs::remove_file(&part);
         log_line("Info", "Download", p, "Kept the newer local copy");
-        return Ok(());
+        return Ok(DownloadOutcome::Skipped);
     }
     if let Err(e) = install_file(&part, &target) {
         push(
@@ -3304,19 +3660,10 @@ fn download(
             p,
             format!("Cannot write file (is it open?): {e}"),
         );
-        return Ok(());
+        return Ok(DownloadOutcome::Skipped);
     }
-    st.baseline.insert(
-        k.into(),
-        Baseline {
-            hash: actual,
-            version: r.version.clone(),
-            path: p.into(),
-        },
-    );
     push(shared, app, "Info", "Download", p, "Downloaded");
-    st.failed_downloads.remove(k);
-    Ok(())
+    Ok(DownloadOutcome::Installed)
 }
 // rename_remote asks the server to re-spell an existing path. None means the server refused, which
 // is never fatal: the next reconcile sees the server state again.
@@ -3570,6 +3917,7 @@ mod tests {
             exclude_patterns: vec![],
             bandwidth_limit_kib: 0,
             schedule_interval_minutes: 0,
+            transfer_parallelism: default_parallelism(),
         }
     }
 
@@ -4169,6 +4517,79 @@ mod tests {
         // A missing local file never wins: there is no local write to keep.
         assert!(incoming_wins(&root, "gone.txt", &remote_at("h5", "6", 600)));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn block_count_matches_the_server_arithmetic() {
+        // The hash list is refused outright if its length disagrees with the size, so this has to
+        // match the server exactly: one block per 4 MiB started, and a short last block counts.
+        assert_eq!(block_count(0), 0);
+        assert_eq!(block_count(1), 1);
+        assert_eq!(block_count(DELTA_BLOCK), 1);
+        assert_eq!(block_count(DELTA_BLOCK + 1), 2);
+        assert_eq!(block_count(DELTA_BLOCK * 50), 50);
+        assert!(DELTA_MIN >= DELTA_BLOCK, "delta must not pay overhead below one block");
+    }
+
+    #[test]
+    fn parallel_fetch_visits_every_job_once() {
+        // A worker pool must not drop or duplicate a path: each file has to be pulled exactly once,
+        // however the queue is drained.
+        let jobs: Vec<usize> = (0..40).collect();
+        let seen = Mutex::new(Vec::new());
+        let outcomes = fetch_many(jobs, 4, |job| {
+            seen.lock().unwrap().push(job);
+            Ok(DownloadOutcome::Installed)
+        });
+        assert_eq!(outcomes.len(), 40);
+        let mut visited = seen.into_inner().unwrap();
+        visited.sort_unstable();
+        assert_eq!(visited, (0..40).collect::<Vec<_>>());
+        assert!(outcomes.iter().all(|(_, r)| r.as_ref() == Ok(&DownloadOutcome::Installed)));
+    }
+
+    #[test]
+    fn parallel_fetch_keeps_one_workers_error_with_its_own_path() {
+        // A per-file failure must stay attached to that path, not be applied to a neighbour.
+        let jobs = vec!["ok-a".to_string(), "bad".to_string(), "ok-b".to_string()];
+        let outcomes = fetch_many(jobs, 3, |job: String| {
+            if job == "bad" {
+                return Err("unreadable".to_string());
+            }
+            Ok(DownloadOutcome::Installed)
+        });
+        let failed: Vec<String> = outcomes
+            .iter()
+            .filter(|(_, r)| r.is_err())
+            .map(|(job, _)| job.clone())
+            .collect();
+        assert_eq!(failed, vec!["bad".to_string()]);
+    }
+
+    #[test]
+    fn parallel_fetch_never_exceeds_the_bound() {
+        // The point of the limit is to keep a personal server from being hit by dozens of sockets,
+        // so the worker count is clamped no matter what the settings say.
+        let active = Arc::new(Mutex::new(0usize));
+        let peak = Arc::new(Mutex::new(0usize));
+        let jobs: Vec<usize> = (0..12).collect();
+        let (active2, peak2) = (Arc::clone(&active), Arc::clone(&peak));
+        fetch_many(jobs, 1000, move |_| {
+            let now = {
+                let mut a = active2.lock().unwrap();
+                *a += 1;
+                *a
+            };
+            let mut p = peak2.lock().unwrap();
+            if now > *p {
+                *p = now;
+            }
+            drop(p);
+            thread::sleep(Duration::from_millis(10));
+            *active2.lock().unwrap() -= 1;
+            Ok(DownloadOutcome::Installed)
+        });
+        assert!(*peak.lock().unwrap() <= TRANSFER_MAX as usize);
     }
 
     #[test]
