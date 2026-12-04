@@ -1,7 +1,8 @@
 #!/bin/sh
 # Two-way sync scenario over the real server binary. Clients A and B keep a mirror directory, a
 # baseline (path -> hash of the last synchronized content) and a cursor, mirroring the desktop
-# client: a remote change may only replace local bytes that still match the baseline.
+# client: whichever side wrote last wins, so a remote change replaces local bytes only when the
+# local copy is not newer.
 set -eu
 # Build the server first: (cd server && go build -o /tmp/nodrive-server .)
 SERVER_BIN=${SERVER_BIN:-/tmp/nodrive-server}
@@ -34,15 +35,31 @@ set_baseline() {
     printf '%s %s\n' "$2" "$3" >>"$1.baseline.tmp"
     mv "$1.baseline.tmp" "$1.baseline"
 }
+drop_baseline() {
+    grep -v "^$2 " "$1.baseline" 2>/dev/null >"$1.baseline.tmp" || true
+    mv "$1.baseline.tmp" "$1.baseline"
+}
+# incoming_wins <file> <rfc3339 stamp>: true when the server write is at least as new as the local
+# file, which is the rule the desktop client applies. One second of slack absorbs clock skew.
+incoming_wins() {
+    [ -f "$1" ] || { echo yes; return; }
+    local_ts=$(date -r "$1" +%s)
+    server_ts=$(date -d "$2" +%s 2>/dev/null || echo 0)
+    [ $((server_ts + 1)) -ge "$local_ts" ] && echo yes || echo no
+}
 
 # client_pull <client>: apply changes after the stored cursor.
 client_pull() {
     dir=$1
     cur=$(cat "$dir.cursor" 2>/dev/null || echo 0)
     auth "$BASE/api/v1/changes?after=$cur" >"$WORK/changes.json"
-    jq -r '.changes[] | [.change_id,.path,.action,.version,(.is_directory // false),(.hash // "")] | @tsv' \
-        "$WORK/changes.json" | tr -d '\r' >"$WORK/list"
-    while IFS='	' read -r id path action version isdir hash; do
+    # A unit separator, not a tab: IFS treats a tab as whitespace, and a delete row carries an
+    # empty hash, so consecutive tab separators collapse and shift every later field.
+    US=$(printf '')
+    jq -r --arg sep "$US" '.changes[] | [.change_id,.path,.action,.version,(.is_directory // false),(.hash // ""),(.timestamp // "")] | join($sep)' \
+        "$WORK/changes.json" | tr -d "" >"$WORK/list"
+    while IFS="$US" read -r id path action version isdir hash stamp; do
+        skip=no
         case "$action" in
             upload|restore|mkdir)
                 if [ "$isdir" = "true" ]; then
@@ -51,24 +68,27 @@ client_pull() {
                     if [ -f "$dir/$path" ]; then
                         local_hash=$(sha256sum "$dir/$path" | cut -d' ' -f1)
                         base=$(baseline_hash "$dir" "$path")
-                        if [ "$local_hash" != "$base" ]; then
-                            # Locally edited since the baseline: preserve it, never overwrite.
-                            mv "$dir/$path" "$dir/$(basename "$path" .txt) (conflict copy).txt"
+                        # An edit newer than this version is the later write: keep it and let the
+                        # push pass send it, instead of downloading over it.
+                        if [ "$local_hash" != "$base" ] && [ "$(incoming_wins "$dir/$path" "$stamp")" = no ]; then
+                            skip=yes
                         fi
                     fi
-                    mkdir -p "$dir/$(dirname "$path")"
-                    code=$(auth -o "$dir/.download" -w '%{http_code}' -H "If-Match: \"$version\"" \
-                        "$BASE/api/v1/files/$(enc "$path")")
-                    if [ "$code" = "412" ] || [ "$code" = "404" ]; then
-                        # A replayed row: the path moved on since it was written. Fetch the current
-                        # version, which is what the desktop client's manifest gives it.
-                        version=$(auth "$BASE/api/v1/manifest" | jq -r --arg p "$path" '.files[$p].version // empty')
+                    if [ "$skip" = no ]; then
+                        mkdir -p "$dir/$(dirname "$path")"
                         code=$(auth -o "$dir/.download" -w '%{http_code}' -H "If-Match: \"$version\"" \
                             "$BASE/api/v1/files/$(enc "$path")")
+                        if [ "$code" = "412" ] || [ "$code" = "404" ]; then
+                            # A replayed row: the path moved on since it was written. Fetch the
+                            # current version, which is what the desktop client's manifest gives it.
+                            version=$(auth "$BASE/api/v1/manifest" | jq -r --arg p "$path" '.files[$p].version // empty')
+                            code=$(auth -o "$dir/.download" -w '%{http_code}' -H "If-Match: \"$version\"" \
+                                "$BASE/api/v1/files/$(enc "$path")")
+                        fi
+                        [ "$code" = "200" ] || fail "download $path -> $code: $(cat "$dir/.download")"
+                        mv "$dir/.download" "$dir/$path"
+                        set_baseline "$dir" "$path" "$(sha256sum "$dir/$path" | cut -d' ' -f1)"
                     fi
-                    [ "$code" = "200" ] || fail "download $path -> $code: $(cat "$dir/.download")"
-                    mv "$dir/.download" "$dir/$path"
-                    set_baseline "$dir" "$path" "$(sha256sum "$dir/$path" | cut -d' ' -f1)"
                 fi ;;
             rename)
                 from=$(jq -r --arg id "$id" '.changes[] | select(.change_id==$id) | .from // ""' "$WORK/changes.json")
@@ -84,18 +104,20 @@ client_pull() {
                 else
                     if [ -n "$from" ] && [ -f "$dir/$from" ]; then
                         mkdir -p "$(dirname "$dir/$path")"
-                        # A move takes over the destination name: bytes this device edited there
-                        # would be overwritten silently, so keep them as a conflict copy first.
+                        # A move takes over the destination name. When this device wrote newer bytes
+                        # there, the move waits: the local file is the later write.
                         if [ -f "$dir/$path" ]; then
                             dest_hash=$(sha256sum "$dir/$path" | cut -d' ' -f1)
-                            [ "$dest_hash" = "$hash" ] || mv "$dir/$path" \
-                                "$dir/$(basename "$path" .txt) (conflict copy).txt"
+                            if [ "$dest_hash" != "$hash" ] && [ "$(incoming_wins "$dir/$path" "$stamp")" = no ]; then
+                                skip=yes
+                            fi
                         fi
-                        mv "$dir/$from" "$dir/$path"
-                        old_hash=$(baseline_hash "$dir" "$from")
-                        grep -v "^$from " "$dir.baseline" >"$dir.baseline.tmp" 2>/dev/null || true
-                        mv "$dir.baseline.tmp" "$dir.baseline"
-                        [ -n "$old_hash" ] && set_baseline "$dir" "$path" "$old_hash"
+                        if [ "$skip" = no ]; then
+                            mv "$dir/$from" "$dir/$path"
+                            old_hash=$(baseline_hash "$dir" "$from")
+                            drop_baseline "$dir" "$from"
+                            [ -n "$old_hash" ] && set_baseline "$dir" "$path" "$old_hash"
+                        fi
                     elif [ ! -f "$dir/$path" ]; then
                         # The device never had the source: fetch the bytes the move row names.
                         mkdir -p "$(dirname "$dir/$path")"
@@ -111,10 +133,13 @@ client_pull() {
                 elif [ -f "$dir/$path" ]; then
                     local_hash=$(sha256sum "$dir/$path" | cut -d' ' -f1)
                     base=$(baseline_hash "$dir" "$path")
-                    if [ "$local_hash" = "$base" ]; then
-                        rm -f "$dir/$path"
+                    # A local edit newer than the delete is the later write, so it goes back up
+                    # instead of being erased here.
+                    if [ "$local_hash" != "$base" ] && [ "$(incoming_wins "$dir/$path" "$stamp")" = no ]; then
+                        skip=yes
                     else
-                        mv "$dir/$path" "$dir/$(basename "$path" .txt) (conflict copy).txt"
+                        rm -f "$dir/$path"
+                        drop_baseline "$dir" "$path"
                     fi
                 fi ;;
         esac
@@ -165,11 +190,15 @@ client_push() {
         code=$(auth -o /dev/null -w '%{http_code}' -X DELETE -H "If-Match: \"$version\"" \
             "$BASE/api/v1/files/$(enc "$path")")
         case "$code" in 200|404|412) ;; *) fail "delete $path -> $code" ;; esac
+        drop_baseline "$dir" "$path"
     done <"$WORK/remote"
     # Everything this client just wrote is now represented by the server, so its cursor starts
     # after those changes (the desktop cycle does the same at the end of a full reconcile).
     auth "$BASE/api/v1/manifest" | jq -r .change_id >"$dir.cursor"
 }
+
+# ago <seconds> <file>: backdate a file so a test can say which side wrote last.
+ago() { touch -d "@$(( $(date +%s) - $1 ))" "$2"; }
 
 A="$WORK/a"; B="$WORK/b"; mkdir -p "$A" "$B"
 
@@ -202,37 +231,70 @@ code=$(auth -o /dev/null -w '%{http_code}' -X PUT -H 'If-Match: "1"' --data-bina
 [ "$(cat "$A/report.txt")" = "alpha edited by B" ] || fail "stale write reached the file"
 echo "OK: stale precondition rejected with 412"
 
-# Remote delete while A holds a newer local edit: the delete must not destroy those bytes.
+# Remote delete while A holds an older local edit: the delete is the later write, so it applies.
 ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["report.txt"].version')
-printf 'local edit after remote delete' >"$A/report.txt"
+printf 'old local edit' >"$A/report.txt"
+ago 600 "$A/report.txt"
 code=$(auth -o /dev/null -w '%{http_code}' -X DELETE -H "If-Match: \"$ver\"" \
     "$BASE/api/v1/files/report.txt")
 [ "$code" = "200" ] || fail "delete failed: $code"
 client_pull "$A"
-[ -f "$A/report (conflict copy).txt" ] || fail "local edit was destroyed by the remote delete"
-[ ! -e "$A/report.txt" ] || fail "remote delete was not applied to the unedited path"
-client_push "$A"
-hash=$(sha256sum "$A/report (conflict copy).txt" | cut -d' ' -f1)
-remote=$(auth "$BASE/api/v1/manifest" | jq -r '.files["report (conflict copy).txt"].hash // empty')
-[ "$remote" = "$hash" ] || fail "local edit was not restored to the server"
-echo "OK: local edit survives a remote delete"
+[ -e "$A/report.txt" ] && fail "an older local edit survived a newer remote delete"
+echo "OK: a remote delete replaces an older local edit"
 
-# Simultaneous edits: both sides start from the same version, B wins the race, and A's write is
-# refused. A must keep its own bytes as a conflict copy and adopt the committed content.
-ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["report (conflict copy).txt"].version')
+# The other way round: a local edit written after the remote delete is the later write, so it stays
+# and goes back to the server. No conflict copy is made and nothing is asked of the user.
+printf 'back again' >"$A/report.txt"
+client_push "$A"
+client_pull "$B"
+ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["report.txt"].version')
+code=$(auth -o /dev/null -w '%{http_code}' -X DELETE -H "If-Match: \"$ver\"" \
+    "$BASE/api/v1/files/report.txt")
+[ "$code" = "200" ] || fail "delete failed: $code"
+# The client allows one second of clock skew, so wait past it: this write has to be unambiguously
+# later than the delete for the check to mean anything.
+sleep 2
+printf 'local edit after remote delete' >"$A/report.txt"
+client_pull "$A"
+[ "$(cat "$A/report.txt")" = "local edit after remote delete" ] || fail "a newer local edit was destroyed by the remote delete"
+client_push "$A"
+[ "$(auth "$BASE/api/v1/manifest" | jq -r '.files["report.txt"].deleted // false')" = "false" ] ||
+    fail "the newer local edit was not restored to the server"
+echo "OK: a newer local edit survives a remote delete"
+
+# Simultaneous edits: both sides start from the same version. B commits first, then A writes; A's
+# copy is the later write, so it replaces the server version instead of being set aside.
+auth "$BASE/api/v1/manifest" | jq -r '.files["report.txt"].version' >"$WORK/ver-race"
+ver=$(cat "$WORK/ver-race")
 printf 'edit from B' >"$WORK/b-edit.txt"
 code=$(auth -o /dev/null -w '%{http_code}' -X PUT -H "If-Match: \"$ver\"" \
-    --data-binary @"$WORK/b-edit.txt" "$BASE/api/v1/files/report%20(conflict%20copy).txt")
+    --data-binary @"$WORK/b-edit.txt" "$BASE/api/v1/files/report.txt")
 [ "$code" = "200" ] || fail "B's edit was refused: $code"
-printf 'edit from A' >"$A/report (conflict copy).txt"
-code=$(auth -o /dev/null -w '%{http_code}' -X PUT -H "If-Match: \"$ver\"" \
-    --data-binary @"$A/report (conflict copy).txt" "$BASE/api/v1/files/report%20(conflict%20copy).txt")
-[ "$code" = "412" ] || fail "concurrent edit was not refused: $code"
+# Past the client's one-second skew allowance, so this write is unambiguously the later one.
+sleep 2
+printf 'edit from A, written later' >"$A/report.txt"
 client_pull "$A"
-[ "$(cat "$A/report (conflict copy).txt")" = "edit from B" ] || fail "A did not adopt the committed edit"
-[ "$(cat "$A/report (conflict copy) (conflict copy).txt")" = "edit from A" ] ||
-    fail "A lost its own edit"
-echo "OK: simultaneous edits preserve both sides"
+[ "$(cat "$A/report.txt")" = "edit from A, written later" ] || fail "A's newer edit was overwritten by the older server copy"
+client_push "$A"
+[ "$(auth "$BASE/api/v1/manifest" | jq -r '.files["report.txt"].hash')" = "$(sha256sum "$A/report.txt" | cut -d' ' -f1)" ] ||
+    fail "A's newer edit did not reach the server"
+client_pull "$B"
+[ "$(cat "$B/report.txt")" = "edit from A, written later" ] || fail "B did not adopt the later write"
+[ -z "$(find "$A" "$B" -name '*conflict*' 2>/dev/null)" ] || fail "a conflict copy was made"
+echo "OK: simultaneous edits converge on the later write"
+
+# The same race decided the other way: A's local edit is older than B's commit, so A adopts it and
+# its own bytes are replaced. Still no copy, no prompt.
+ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["report.txt"].version')
+printf 'edit from B again' >"$WORK/b-edit2.txt"
+code=$(auth -o /dev/null -w '%{http_code}' -X PUT -H "If-Match: \"$ver\"" \
+    --data-binary @"$WORK/b-edit2.txt" "$BASE/api/v1/files/report.txt")
+[ "$code" = "200" ] || fail "B's second edit was refused: $code"
+printf 'edit from A, written earlier' >"$A/report.txt"
+ago 600 "$A/report.txt"
+client_pull "$A"
+[ "$(cat "$A/report.txt")" = "edit from B again" ] || fail "A did not adopt the later server write"
+echo "OK: the older local edit is replaced by the later server write"
 
 # A move made in the web UI is one rename row. The file must end up under the new name on a device
 # that already had it, and no delete row for the old name may reach the other device: that row used
@@ -250,22 +312,42 @@ client_pull "$B"
 [ -e "$B/move-me.txt" ] && fail "B kept the old name after the move"
 echo "OK: a server-side file move reaches a second device"
 
-# A move that lands on a name this device already uses with different bytes: the moved file wins the
-# name, and the local bytes survive as a conflict copy instead of being overwritten by the rename.
+# A move that lands on a name this device already uses with older bytes: the move is the later
+# write, so it takes the name and the older local bytes are replaced. No copy is kept.
 printf 'moved onto a taken name' >"$A/src-two.txt"
 client_push "$A"
 client_pull "$B"
 [ -f "$B/src-two.txt" ] || fail "B did not receive src-two.txt"
-printf 'b local edit' >"$B/land.txt"
+printf 'b old edit' >"$B/land.txt"
+ago 600 "$B/land.txt"
 ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["src-two.txt"].version')
 curl -sf -o /dev/null -H "Authorization: Bearer $TOKEN" -X POST \
     -d "{\"from\":\"src-two.txt\",\"to\":\"land.txt\",\"version\":\"$ver\"}" \
     "$BASE/api/v1/rename" || fail "move onto an unused server name was refused"
 client_pull "$B"
-[ "$(cat "$B/land.txt")" = "moved onto a taken name" ] || fail "B did not apply the move"
-[ "$(cat "$B/land (conflict copy).txt")" = "b local edit" ] || fail "the move overwrote B's own bytes"
+[ "$(cat "$B/land.txt")" = "moved onto a taken name" ] || fail "B did not apply the later write"
 [ -e "$B/src-two.txt" ] && fail "B kept the source name after the move"
-echo "OK: a move never overwrites bytes a device already holds"
+[ -z "$(find "$B" -name '*conflict*' 2>/dev/null)" ] || fail "the move kept a conflict copy"
+echo "OK: a move replaces an older local file at the destination"
+
+# And when the local file at the destination is the later write, the move waits and the local bytes
+# go up instead: the newer content wins either way.
+printf 'moved onto a taken name again' >"$A/src-three.txt"
+client_push "$A"
+client_pull "$B"
+[ -f "$B/src-three.txt" ] || fail "B did not receive src-three.txt"
+ver=$(auth "$BASE/api/v1/manifest" | jq -r '.files["src-three.txt"].version')
+curl -sf -o /dev/null -H "Authorization: Bearer $TOKEN" -X POST \
+    -d "{\"from\":\"src-three.txt\",\"to\":\"land.txt\",\"version\":\"$ver\"}" \
+    "$BASE/api/v1/rename" || fail "second move was refused"
+# The edit at the destination lands after the move and past the skew allowance, so it is the later
+# write and the move must wait for it.
+sleep 2
+printf 'b newer edit' >"$B/land.txt"
+client_pull "$B"
+[ "$(cat "$B/land.txt")" = "b newer edit" ] || fail "the move overwrote the newer local bytes"
+[ -f "$B/src-three.txt" ] || fail "the held-back move dropped the source file"
+echo "OK: a move never overwrites a newer local file"
 
 # The same for a folder move: every child arrives as a rename, the source folder must disappear,
 # and a device that already held the tree must still hold it under the new name.
@@ -274,7 +356,7 @@ printf 'inside' >"$A/box/inside.txt"
 client_push "$A"
 client_pull "$B"
 [ -f "$B/box/inside.txt" ] || fail "B did not receive box/inside.txt"
-ver=$(auth "$BASE/api/v1/folders?path=" >/dev/null 2>&1; auth "$BASE/api/v1/manifest" | jq -r '.directories["box"].version')
+ver=$(auth "$BASE/api/v1/manifest" | jq -r '.directories["box"].version')
 curl -sf -o /dev/null -H "Authorization: Bearer $TOKEN" -X POST     -d "{\"from\":\"box\",\"to\":\"crate\",\"version\":\"$ver\"}"     "$BASE/api/v1/rename" || fail "folder move was refused"
 client_pull "$B"
 [ -f "$B/crate/inside.txt" ] || fail "B lost the files of the moved folder"

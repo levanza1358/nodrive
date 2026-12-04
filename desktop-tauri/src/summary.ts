@@ -21,7 +21,6 @@ type Snapshot = {
   last_sync: string | null;
   activity: Activity[];
   failed: Activity[];
-  conflicts: Activity[];
   checkpoint: { at: string; change_id: string } | null;
 };
 
@@ -93,7 +92,6 @@ function render(value: Snapshot) {
       <div class="summary-counts">
         ${count("Activity", value.activity.length)}
         ${count("Failed", value.failed.length, "error")}
-        ${count("Conflicts", value.conflicts.length, "warning")}
       </div>
       <section class="summary-feed">
         <h2 class="summary-feed-title">Recent activity</h2>

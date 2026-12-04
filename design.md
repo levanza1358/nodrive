@@ -32,7 +32,7 @@ Protocol v1 exposes a manifest containing file and directory states. Mutations u
 - Deleted files and directories remain as tombstones for offline clients.
 - `/v1/changes` reports `oldest_change_id` and `truncated`; a client whose cursor is older than the retained log, or ahead of the server (restore from an older backup), rebuilds from the manifest instead of advancing a cursor over unseen changes.
 
-The Tauri worker compares the current local scan, remote manifest, and persisted baseline. SHA-256 verifies file content. Concurrent changes generate conflict copies. Partial downloads use stable `.nodrive-part` files; resumable uploads use server sessions. Older servers remain compatible through raw file PUT fallback. The worker stores a checkpoint (`{at, change_id, full}`) with the baseline, shown in the UI as `Synced to change N · <time>`, and persists activity/conflict history to `profiles/<hash>/history.json`.
+The Tauri worker compares the current local scan, remote manifest, and persisted baseline. SHA-256 verifies file content. Concurrent changes resolve by write time: the later write is the current version. Partial downloads use stable `.nodrive-part` files; resumable uploads use server sessions. Older servers remain compatible through raw file PUT fallback. The worker stores a checkpoint (`{at, change_id, full}`) with the baseline, shown in the UI as `Synced to change N · <time>`, and persists activity history to `profiles/<hash>/history.json`.
 
 ## Recovery features
 

@@ -7,7 +7,6 @@ export const icons = {
     `<rect x="1" y="1" width="6" height="6" rx="1.2"/><rect x="9" y="1" width="6" height="6" rx="1.2"/><rect x="1" y="9" width="6" height="6" rx="1.2"/><rect x="9" y="9" width="6" height="6" rx="1.2"/>`,
   ),
   activity: line(`<path d="M4.5 13.2V3.4m0 0L2.1 5.8M4.5 3.4l2.4 2.4"/><path d="M11.5 2.8v9.8m0 0 2.4-2.4m-2.4 2.4-2.4-2.4"/>`),
-  conflicts: line(`<path d="M8 1.7 14.3 8 8 14.3 1.7 8Z"/>`),
   settings: line(
     `<circle cx="8" cy="8" r="2.6"/><path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4"/>`,
   ),

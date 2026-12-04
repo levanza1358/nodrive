@@ -194,42 +194,29 @@ check("a remote delete removes the local file", ok)
 ok, detail = converge()
 check("both sides converge after the remote batch", ok, detail)
 
-# 3. Conflict: edit the same file on both sides at once. Nothing may be lost.
-rel = f"{PREFIX}/conflict.txt"
-push("conflict.txt", b"both start here")
+# 3. Race: edit the same file on both sides at once. The later write wins; no copy is made and
+#    nothing is left for the user to resolve.
+rel = f"{PREFIX}/race.txt"
+push("race.txt", b"both start here")
 ok = wait_client(rel, hashlib.sha256(b"both start here").hexdigest())
-check("conflict fixture reaches the client", ok)
+check("race fixture reaches the client", ok)
 files, _ = manifest()
 ver = files[rel]["version"]
-with open(os.path.join(SYNC, rel), "wb") as f:
-    f.write(b"edited on this pc")
+# The remote write happens first, so the local edit written after it is the later one.
 code, _ = api("PUT", f"/api/v1/files/{enc(rel)}", b"edited on the other pc", {"If-Match": f'"{ver}"'})
 check("the competing remote edit is accepted", code == 200, str(code))
-local_now = None
-deadline = time.time() + CLIENT_SETTLE
-while time.time() < deadline:
-    local_now = tree(SYNC)
-    if local_now.get(rel) == hashlib.sha256(b"edited on the other pc").hexdigest():
-        break
-    time.sleep(0.5)
-check("the client adopts the committed remote edit", local_now.get(rel) == hashlib.sha256(b"edited on the other pc").hexdigest())
-preserved = [p for p, h in local_now.items() if p.startswith(PREFIX) and h == hashlib.sha256(b"edited on this pc").hexdigest()]
-check("the local edit survives as its own copy", len(preserved) == 1, str(preserved))
+with open(os.path.join(SYNC, rel), "wb") as f:
+    f.write(b"edited on this pc")
+ok, detail = converge(timeout=90)
+check("simultaneous edits converge on the later write", ok, detail)
 files, _ = manifest()
-# A preserved copy holds the bytes of the file it came from. Announcing it as a move of that file
-# deletes the original name on the server, and every other device then deletes the file locally.
-# It has to arrive as a new file instead, with the original untouched.
 check(
-    "the preserved copy does not consume the file it was copied from",
-    files.get(rel, {}).get("hash") == hashlib.sha256(b"edited on the other pc").hexdigest(),
+    "the later local edit reaches the server",
+    files.get(rel, {}).get("hash") == hashlib.sha256(b"edited on this pc").hexdigest(),
     str(files.get(rel)),
 )
-check(
-    "the preserved copy reaches the server as its own file",
-    len([p for p, v in files.items() if p.startswith(PREFIX) and v.get("hash") == hashlib.sha256(b"edited on this pc").hexdigest()]) == 1,
-)
-ok, detail = converge()
-check("the conflict pair converges", ok, detail)
+leftover = [p for p in tree(SYNC) if "conflict" in p.lower()]
+check("no conflict copy is left behind", not leftover, str(leftover))
 
 # 4. Churn: 40 rapid local rewrites while the other device rewrites too. The last writer wins on
 #    the server; what matters is that no cycle errors out and the trees end up equal.

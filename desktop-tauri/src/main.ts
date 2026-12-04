@@ -19,7 +19,6 @@ type Activity = {
   progress: number | null;
   transferred: number;
   total: number | null;
-  saved_as: string;
   created: number;
 };
 
@@ -46,7 +45,6 @@ type Snapshot = {
   settings: Settings;
   activity: Activity[];
   failed: Activity[];
-  conflicts: Activity[];
   checkpoint: Checkpoint | null;
   needs_setup: boolean;
   delete_blocked: string;
@@ -76,7 +74,7 @@ function syncFolderPlaceholder(): string {
   return platform.os === "windows" ? "C:\\Users\\You\\NoDrive" : `${platform.os === "macos" ? "/Users/You" : "/home/you"}/NoDrive`;
 }
 
-type Page = "overview" | "activity" | "conflicts" | "settings";
+type Page = "overview" | "activity" | "settings";
 
 const root = document.querySelector<HTMLDivElement>("#app");
 if (!root) throw new Error("App root not found");
@@ -92,7 +90,6 @@ root.innerHTML = `
       <nav class="nav" aria-label="Main navigation">
         <button class="nav-item active" data-page="overview"><span class="ico">${icon("overview")}</span><span>Overview</span></button>
         <button class="nav-item" data-page="activity"><span class="ico">${icon("activity")}</span><span>Activity</span><span id="activityBadge" class="badge hidden"></span></button>
-        <button class="nav-item" data-page="conflicts"><span class="ico">${icon("conflicts")}</span><span>Conflicts</span><span id="conflictBadge" class="badge warning hidden"></span></button>
         <button class="nav-item" data-page="settings"><span class="ico">${icon("settings")}</span><span>Settings</span></button>
       </nav>
       <button id="themeButton" class="theme-button" type="button" aria-label="Switch to dark mode"><span id="themeIcon" class="ico">${icon("moon")}</span><span id="themeLabel">Dark mode</span></button>
@@ -122,7 +119,6 @@ root.innerHTML = `
         <div class="stat-grid">
           <article class="stat-card"><span class="stat-icon blue">${icon("activity")}</span><div><small>ACTIVITY</small><strong id="activityCount">0</strong><span>recent operations</span></div></article>
           <article class="stat-card"><span class="stat-icon red">${icon("alert")}</span><div><small>FAILED</small><strong id="failedCount">0</strong><span>need attention</span></div></article>
-          <article class="stat-card"><span class="stat-icon amber">${icon("conflicts")}</span><div><small>CONFLICTS</small><strong id="conflictCount">0</strong><span>copies preserved</span></div></article>
         </div>
 
         <div class="content-grid">
@@ -135,12 +131,6 @@ root.innerHTML = `
         <header class="page-header compact"><div><h1>Activity</h1><p class="subtitle">Recent transfers, cleared after 5 minutes. Failures stay under Failed.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
         <div class="filter-tabs" role="tablist" aria-label="Activity filter"><button class="active" data-filter="all" role="tab">All <span id="allCount">0</span></button><button data-filter="failed" role="tab">Failed <span id="filterFailedCount">0</span></button></div>
         <section class="panel list-panel"><div id="activityList" class="activity-list full"></div></section>
-      </section>
-
-      <section class="page" data-view="conflicts">
-        <header class="page-header compact"><div><h1>Conflicts</h1><p class="subtitle">A local copy is preserved when both sides change.</p></div><button id="conflictFolderButton" class="button secondary">Open sync folder</button></header>
-        <div class="info-banner"><span class="ico">${icon("info")}</span><p><strong>Your data stays safe.</strong> When both sides changed, your copy is renamed instead of overwriting either version. <strong>Keep mine</strong> makes your copy the current file and uploads it; <strong>Discard my copy</strong> leaves the server version in place.</p></div>
-        <section class="panel list-panel"><div id="conflictList" class="activity-list full"></div></section>
       </section>
 
       <section class="page" data-view="settings">
@@ -249,7 +239,6 @@ const categoryIcon = (category: string) => {
   if (/download/i.test(category)) return icon("download");
   if (/delete/i.test(category)) return icon("close");
   if (/rename|move/i.test(category)) return icon("activity");
-  if (/conflict/i.test(category)) return icon("conflicts");
   if (/sync/i.test(category)) return icon("activity");
   return icon("dot");
 };
@@ -279,28 +268,6 @@ const activityDetail = (item: Activity) => {
   const size = item.total === null ? formatBytes(item.transferred) : `${formatBytes(item.transferred)} of ${formatBytes(item.total)}`;
   return `${verb} · ${escapeHtml(size)}${item.progress === null ? "" : ` · ${item.progress}%`}`;
 };
-
-const conflictMarkup = (items: Activity[]) => {
-  if (!items.length) return `<div class="empty-state"><span class="ico">${icon("check")}</span><h3>No conflicts</h3><p>All changes synced without conflicts.</p></div>`;
-  return items.map((item) => {
-    const saved = item.saved_as ? `Your copy was saved as ${escapeHtml(item.saved_as)} · ${escapeHtml(item.time)}` : escapeHtml(item.message);
-    const action = (name: "keep_mine" | "keep_server", label: string, danger = false) => `<button class="text-button${danger ? " danger" : ""}" type="button" data-conflict="${escapeHtml(item.path)}" data-action="${name}" aria-label="${label} for ${escapeHtml(item.path)}"${item.saved_as ? "" : " disabled"}>${label}</button>`;
-    return `<article class="activity-item warning conflict-row"><span class="activity-icon conflict">${icon("conflicts")}</span><div><strong>${escapeHtml(item.path)}</strong><span>${saved}</span></div><div class="conflict-actions">${action("keep_mine", "Keep mine")}${action("keep_server", "Discard my copy", true)}</div></article>`;
-  }).join("");
-};
-
-// pendingDiscard tracks the conflict whose discard is armed. The list re-renders on every
-// snapshot, so the armed label is re-applied instead of living only on the old button element.
-let pendingDiscard = "";
-
-function applyDiscardArm() {
-  const buttons = document.querySelectorAll<HTMLButtonElement>("#conflictList button[data-action='keep_server']");
-  buttons.forEach((button) => {
-    const armed = button.dataset.conflict?.toLowerCase() === pendingDiscard;
-    button.textContent = armed ? "Confirm discard" : "Discard my copy";
-    button.setAttribute("aria-label", armed ? `Confirm discarding your copy of ${button.dataset.conflict}` : `Discard my copy of ${button.dataset.conflict}`);
-  });
-}
 
 const activityMarkup = (items: Activity[], emptyTitle: string, emptyText: string) => {
   if (!items.length) return `<div class="empty-state"><span class="ico">${icon("check")}</span><h3>${emptyTitle}</h3><p>${emptyText}</p></div>`;
@@ -340,17 +307,13 @@ function render(value: Snapshot) {
 
   element("activityCount").textContent = String(value.activity.length);
   element("failedCount").textContent = String(value.failed.length);
-  element("conflictCount").textContent = String(value.conflicts.length);
   setBadge("activityBadge", value.activity.length);
-  setBadge("conflictBadge", value.conflicts.length);
   element("folderSummary").textContent = value.settings.sync_folder || "Not selected";
   element("serverSummary").textContent = value.settings.server_url || "Not configured";
   element("recentActivity").innerHTML = activityMarkup(value.activity.slice(0, 5), "No activity yet", "Transfer activity will appear here.");
   element("allCount").textContent = String(value.activity.length);
   element("filterFailedCount").textContent = String(value.failed.length);
   renderActivityList();
-  element("conflictList").innerHTML = conflictMarkup(value.conflicts);
-  applyDiscardArm();
   fillSettings(value.settings);
 }
 
@@ -471,23 +434,6 @@ function closeConfirm(value: boolean) {
 async function resetClient() {
   if (!(await askConfirm())) return;
   await run(async () => { render(await invoke<Snapshot>("reset_client")); navigate("settings"); toast("Client reset to factory settings"); }, "Could not reset client");
-}
-
-async function resolveConflict(path: string, action: string) {
-  // Discarding deletes the preserved copy, so the first click only arms the button.
-  if (action === "keep_server" && pendingDiscard !== path.toLowerCase()) {
-    pendingDiscard = path.toLowerCase();
-    applyDiscardArm();
-    window.setTimeout(() => {
-      if (pendingDiscard === path.toLowerCase()) { pendingDiscard = ""; applyDiscardArm(); }
-    }, 4000);
-    return;
-  }
-  pendingDiscard = "";
-  await run(async () => {
-    render(await invoke<Snapshot>("resolve_conflict", { path, action }));
-    toast(action === "keep_mine" ? "Your copy is now the current file" : "Preserved copy discarded");
-  }, "Could not resolve the conflict");
 }
 
 async function clearActivity() {
@@ -624,11 +570,6 @@ document.addEventListener("keydown", (event) => {
   }
 });
 element("openFolderButton").addEventListener("click", openFolder);
-element("conflictFolderButton").addEventListener("click", openFolder);
-element("conflictList").addEventListener("click", (event) => {
-  const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-conflict]");
-  if (button && !button.disabled) void resolveConflict(button.dataset.conflict ?? "", button.dataset.action ?? "");
-});
 element("openLogButton").addEventListener("click", () => run(() => invoke("open_log"), "Could not open log"));
 ["activityList", "recentActivity"].forEach((id) => element(id).addEventListener("click", (event) => {
   const row = (event.target as HTMLElement).closest<HTMLElement>("button[data-activity-path]");

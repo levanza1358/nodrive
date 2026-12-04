@@ -19,8 +19,8 @@ always has a version to match against.
 ## Safety invariants
 
 - Treat the persisted baseline as the only evidence that a local path was previously synchronized. A missing baseline is not proof that a local file is safe to delete or overwrite.
-- Apply server deletes only when the matching baseline/version proves the local object is the synchronized copy. If local content changed since that baseline, preserve it as a conflict instead of deleting it.
-- Send mutations with the observed server precondition (`If-Match`/`If-None-Match`). A stale precondition is a conflict signal; refresh state and preserve both contents rather than retrying an unconditional write.
+- Apply server deletes only when the matching baseline/version proves the local object is the synchronized copy. A local edit newer than the delete survives and goes back up; an older one is replaced.
+- Send mutations with the observed server precondition (`If-Match`/`If-None-Match`). A stale precondition means the other side wrote first: refresh state and let the newer write win, never retry an unconditional write.
 - Persist baseline and change cursor only after all changes represented by that state are applied and durable locally. The incremental cycle advances the cursor to each change's own `change_id` as that change is applied, so a crash replays at most the change in flight instead of the whole batch. On partial failure, retain the prior cursor so the next cycle can replay idempotently.
 - Recheck or safely stage local data around transfers so an edit during upload/download is not mistaken for the bytes that were committed. Never replace a newer local edit with a stale transfer result.
 - Adopt a remote change without a transfer when the local file already holds exactly the announced hash; the server echoes an upload change back for bytes the client just sent, and downloading them again would rewrite identical content every cycle.
@@ -43,7 +43,8 @@ always has a version to match against.
    ETag on the same version: a proxy in front of the server downgrades `"7"` to `W/"7"` for content
    it rewrites, and an exact string compare read every such file as "changed again" and skipped it
    forever (three images never arrived, one warning per cycle, no error).
-6. Preserve simultaneous edits as conflict copies instead of silently overwriting one side.
+6. Resolve simultaneous edits by write time: the newer content replaces the older one, with no
+   extra file and nothing for the user to answer.
 7. Persist the new baseline, cursor, and a checkpoint (`{at, change_id, full}` in
    `sync-state.json`) only after successful reconciliation. The checkpoint is what the desktop shows
    as "Synced to change N", so catching up is a verifiable position rather than a vague timestamp.
@@ -129,10 +130,9 @@ user can link a fresh empty folder.
 A first bind is read-only towards the server. It pulls the whole server copy in, then lists the
 folder **again** before reconciling: the listing taken at the start of the cycle predates those
 downloads, so every file just pulled in looks absent locally and the delete arm would mirror that as
-a user deletion. On 2026-12-04 that tombstoned 23 files on the server (62 on 2026-12-03); the next
-cycle preserved the local copies as `(conflict …)` duplicates and the originals survived only in
-version history. `DeleteAllowance` also refuses deletion outright for that one cycle, because the
-wipe guard counts against the baseline and a first bind has none.
+a user deletion. On 2026-12-04 that tombstoned 23 files on the server (62 on 2026-12-03); they
+survived only in version history. `DeleteAllowance` also refuses deletion outright for that one
+cycle, because the wipe guard counts against the baseline and a first bind has none.
 
 ## Stale baseline and 412
 
@@ -212,28 +212,28 @@ one `rename` change is published, and reads and deletes still resolve under any 
 `scripts/verify-case-merge.ps1` injects legacy duplicates and asserts the startup merge, including
 that conflicting content survives.
 
-## Conflict behavior
+## Simultaneous writes
 
-Conditional mutation protects against stale writes. If both local and server content changed since the baseline, the client records a conflict and preserves the local bytes under a unique name, `{stem} (conflict {machine} {YYYYmmdd-HHMMSS}[-n]){ext}`, next to the file. The server version then becomes the current file, so neither side loses content.
+There is no conflict resolution step. Every path has exactly one current version on each side, and
+the later write is the current one:
 
-The desktop Conflicts page lists each preserved copy with its full relative path and offers two
-explicit choices:
+- A local file whose bytes differ from the baseline was edited here. If the server version was
+  written later, it replaces the local file; if the local file is later, it is uploaded over the
+  server version.
+- Times come from different clocks, so a one-second slack counts a same-moment write as arriving
+  from the server. A version with no `modified_at` (an older server) is treated as the later write,
+  because its content is what every other device already sees.
+- A remote delete competes the same way: an edit newer than the delete puts the file back, an older
+  edit is removed with it.
+- Nothing is set aside, so no `(conflict …)` copy exists and the desktop has no Conflicts page.
 
-- **Keep mine** moves the preserved copy over the current file and queues it for upload, making the
-  local edit win.
-- **Discard my copy** deletes only the preserved copy and leaves the server version in place. It
-  requires a second click, because it destroys the only local copy of that edit.
-
-Resolution touches exactly the two recorded paths and refuses unknown actions or paths that escape
-the sync folder. Version history on the server provides another recovery path for overwritten or
-deleted file content.
-
-`machine` is the sanitized computer name (`COMPUTERNAME`, falling back to `HOSTNAME`, then `device`),
-so five clients in one shared folder produce distinguishable conflict copies.
+What the scheme does not keep is both halves of a real simultaneous edit: the second writer's bytes
+win and the first are gone. Version history on the server still holds the overwritten content for
+recovery, which is why the very same bytes are never duplicated on disk under a generated name.
 
 ## History survives restart
 
-The activity feed, failed rows, conflict rows, and last sync time are written to
+The activity feed, failed rows, and last sync time are written to
 `profiles/<hash>/history.json` next to `sync-state.json`, capped at the same 200 entries. Reopening
 the desktop app shows what happened while it was closed instead of an empty feed. The file is written
 best-effort and atomically; a read-only profile directory never fails a sync cycle. Saving new
@@ -250,12 +250,13 @@ point in the server history rather than merely having finished a cycle. A full r
 Five computers syncing the same tree is the intended deployment, not an edge case:
 
 - Every client keeps its own baseline and cursor; the server does not track per-device cursors.
-- Concurrent edits to one path produce conflict copies named `<name> (conflict <machine> <YYYYMMDD-HHMMSS>)`
-  with the machine name sanitized, so five writers stay distinguishable.
+- Concurrent edits to one path resolve by write time: five writers end up with one current version,
+  and the others are recoverable from the server's version history.
 - A client that was offline long enough for the change log to be truncated rebuilds from the
   manifest instead of silently skipping the gap.
 - Vector clocks, per-device versioning, and real-time presence are not implemented. Two clients
-  editing the same file at the same moment still end with both contents preserved on disk.
+  editing the same file at the same moment end with the later write on disk and the earlier bytes in
+  version history.
 
 ## Operational limits
 

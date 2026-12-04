@@ -22,7 +22,7 @@ body { min-width: 0; height: 100vh; overflow: hidden; background: var(--surface)
 .summary-stamp { display: block; margin-top: 4px; padding-left: 18px; color: var(--muted); font-size: 11px; }
 
 /* One strip instead of three boxes: fewer frames, more room for the feed. */
-.summary-counts { display: grid; grid-template-columns: repeat(3, 1fr); margin: 13px 14px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
+.summary-counts { display: grid; grid-template-columns: repeat(2, 1fr); margin: 13px 14px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--surface-soft); }
 .summary-count { padding: 7px 2px 8px; border-right: 1px solid var(--border); text-align: center; }
 .summary-count:last-child { border-right: 0; }
 .summary-count strong { display: block; font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }

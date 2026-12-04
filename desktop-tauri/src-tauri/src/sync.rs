@@ -1,4 +1,4 @@
-use chrono::{Local, Utc};
+use chrono::{DateTime, Local, Utc};
 use reqwest::blocking::Client;
 use reqwest::header::{AUTHORIZATION, ETAG, IF_MATCH, IF_NONE_MATCH, RANGE};
 use serde::{Deserialize, Serialize};
@@ -49,9 +49,6 @@ pub struct Activity {
     pub transferred: u64,
     #[serde(default)]
     pub total: Option<u64>,
-    // saved_as is the relative path of the preserved conflict copy. Empty for other entries.
-    #[serde(default)]
-    pub saved_as: String,
     // created is the epoch second the entry was recorded, so finished transfers can age out.
     #[serde(default)]
     pub created: i64,
@@ -65,7 +62,6 @@ pub struct Snapshot {
     pub settings: Settings,
     pub activity: Vec<Activity>,
     pub failed: Vec<Activity>,
-    pub conflicts: Vec<Activity>,
     // checkpoint is the last change the server confirmed this device had caught up to. It is
     // shown instead of a vague "last sync" so a user can see how far this device actually got.
     #[serde(default)]
@@ -93,6 +89,11 @@ struct ChangeEntry {
     hash: String,
     #[serde(default)]
     is_directory: bool,
+    // modified_at is when the server wrote this version. A change row spells this field `timestamp`,
+    // and without the rename the timestamp never arrived: every change looked untimed, so the server
+    // copy always won a tie and a newer local edit was overwritten.
+    #[serde(default, rename = "timestamp")]
+    modified_at: Option<DateTime<Utc>>,
 }
 #[derive(Deserialize)]
 struct ChangesResponse {
@@ -158,7 +159,7 @@ struct RemoteDirectory {
 struct FolderMutation {
     version: String,
 }
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Default)]
 struct Remote {
     #[serde(default)]
     version: String,
@@ -170,6 +171,10 @@ struct Remote {
     deleted: bool,
     #[serde(default)]
     is_directory: bool,
+    // modified_at is when the server wrote this version. Reconciliation compares it with the local
+    // file's modification time to decide which side wins when both changed.
+    #[serde(default)]
+    modified_at: Option<DateTime<Utc>>,
 }
 #[derive(Deserialize)]
 struct Login {
@@ -480,7 +485,6 @@ pub fn load() -> Runtime {
     // Prune after deriving last_sync: the newest row may be exactly the one that expires.
     let now = Utc::now().timestamp();
     prune_activity(&mut history.activity, now);
-    prune_activity(&mut history.conflicts, now);
     Runtime {
         snapshot: Snapshot {
             status: if running { "Syncing" } else { "Paused" }.into(),
@@ -489,7 +493,6 @@ pub fn load() -> Runtime {
             settings,
             activity: history.activity,
             failed: history.failed,
-            conflicts: history.conflicts,
             checkpoint,
             delete_blocked,
             needs_setup: !settings_path().exists(),
@@ -521,9 +524,7 @@ pub fn is_auth_error(message: &str) -> bool {
 pub const ACTIVITY_CAP: usize = 200;
 
 // ACTIVITY_TTL is how long a finished row stays in the feed. A sync runs every few minutes, so an
-// unbounded list of ordinary transfers buries the one row that still needs attention. Two things
-// are exempt: a transfer still in flight, and a conflict, which exists only to be resolved by hand.
-// Errors are not exempt on purpose — the status pill and the log keep them, the feed is a ticker.
+// unbounded list of ordinary transfers buries the one row that still needs attention.
 pub const ACTIVITY_TTL: i64 = 5 * 60;
 
 // How many local deletions one cycle may mirror to the server. A real bulk cleanup still finishes,
@@ -546,22 +547,15 @@ fn entry(level: &str, category: &str, path: &str, message: impl Into<String>) ->
         progress: None,
         transferred: 0,
         total: None,
-        saved_as: String::new(),
         created: Utc::now().timestamp(),
     }
 }
 
-// prune_activity ages rows out of a feed. A preserved conflict copy and an in-flight transfer never
-// expire, because both are work the user still has to act on. A Conflict row without `saved_as` is
-// only the "file is open, retrying" warning: nothing was set aside, so it ages out like any other
-// row instead of sticking in the Conflicts list forever with both buttons disabled.
+// prune_activity ages rows out of a feed. Only a transfer still in flight is exempt, because it is
+// still happening. Errors are not exempt on purpose: the status pill and the log keep them, the feed
+// is a ticker.
 fn prune_activity(list: &mut Vec<Activity>, now: i64) {
-    list.retain(|x| {
-        x.active
-            || (x.category == "Conflict" && !x.saved_as.is_empty())
-            || x.created == 0
-            || now - x.created < ACTIVITY_TTL
-    });
+    list.retain(|x| x.active || x.created == 0 || now - x.created < ACTIVITY_TTL);
 }
 
 fn parse_stamp(time: &str) -> Option<i64> {
@@ -595,8 +589,8 @@ fn clear_history_in(dir: &Path, snapshot: &mut Snapshot) {
     save_history_to(dir, snapshot);
 }
 
-// History is the part of the snapshot that outlives a restart: the activity feed, the failed and
-// conflict rows, and the last successful sync time. Like a desktop drive client, reopening the app
+// History is the part of the snapshot that outlives a restart: the activity feed, the failed rows,
+// and the last successful sync time. Like a desktop drive client, reopening the app
 // must still show what happened while it was closed.
 #[derive(Default, Serialize, Deserialize)]
 struct History {
@@ -606,8 +600,6 @@ struct History {
     activity: Vec<Activity>,
     #[serde(default)]
     failed: Vec<Activity>,
-    #[serde(default)]
-    conflicts: Vec<Activity>,
 }
 
 fn load_history(settings: &Settings) -> History {
@@ -621,11 +613,9 @@ pub fn refresh_history(snapshot: &mut Snapshot) {
     let mut history = load_history(&snapshot.settings);
     let now = Utc::now().timestamp();
     prune_activity(&mut history.activity, now);
-    prune_activity(&mut history.conflicts, now);
     snapshot.last_sync = history.last_sync;
     snapshot.activity = history.activity;
     snapshot.failed = history.failed;
-    snapshot.conflicts = history.conflicts;
     snapshot.checkpoint = load_state(&snapshot.settings)
         .ok()
         .and_then(|state| state.checkpoint);
@@ -642,7 +632,6 @@ fn read_history(dir: &Path) -> History {
         .activity
         .iter_mut()
         .chain(history.failed.iter_mut())
-        .chain(history.conflicts.iter_mut())
     {
         if item.created == 0 {
             item.created = parse_stamp(&item.time).unwrap_or_default();
@@ -662,7 +651,6 @@ fn save_history_to(dir: &Path, snapshot: &Snapshot) {
         last_sync: snapshot.last_sync.clone(),
         activity: snapshot.activity.clone(),
         failed: snapshot.failed.clone(),
-        conflicts: snapshot.conflicts.clone(),
     };
     write_history(dir, &history);
 }
@@ -725,39 +713,48 @@ fn baseline_path<'a>(b: &'a Baseline, key: &'a str) -> &'a str {
     }
 }
 
-// A tracked local file whose bytes no longer match the baseline was edited after the last sync.
-// Downloading over it or deleting it would silently destroy that edit, so the caller must first
-// preserve a conflict copy. Files absent locally need no protection.
-fn local_conflicts_with_remote(
+// local_differs_from_baseline answers whether the file on disk holds bytes this device has not
+// sent yet. Only a tracked file can be "unchanged": a file with no baseline entry, or one whose
+// baseline is a server tombstone, was never synchronized here.
+fn local_differs_from_baseline(
     root: &Path,
     rel: &str,
     baseline: Option<&Baseline>,
-    remote_hash: Option<&str>,
 ) -> Result<bool, String> {
     let path = safe(root, rel)?;
     if !path.is_file() {
         return Ok(false);
     }
-    // An unreadable file (locked, or gone mid-cycle) cannot be compared, so assume it differs:
-    // replacing or deleting it would destroy bytes nobody has read. The caller retries later.
+    // An unreadable file (locked, or gone mid-cycle) cannot be compared. Reporting it as unchanged
+    // would delete or overwrite bytes nobody has read, so treat it as a local edit and let the
+    // caller retry on a later cycle.
     let current = match hash(&path) {
         Ok(current) => current,
         Err(e) if is_transient_io_error(&e) => return Ok(true),
         Err(e) => return Err(e.to_string()),
     };
-    // Already holding the incoming bytes is not a conflict; writing them changes nothing.
-    if remote_hash
-        .map(|h| h.eq_ignore_ascii_case(&current))
-        .unwrap_or(false)
-    {
-        return Ok(false);
-    }
     match baseline {
-        // The local copy still matches what was last synchronized, so it is safe to replace.
         Some(b) if !b.hash.is_empty() => Ok(!current.eq_ignore_ascii_case(&b.hash)),
-        // No baseline, or a tombstone baseline with no content: this local file was never
-        // synchronized, so it is an independent copy and must be preserved.
         _ => Ok(true),
+    }
+}
+
+// incoming_wins answers who wrote last when both sides changed. No copy is set aside and nothing is
+// asked of the user: the newer content simply replaces the older one. The server's version time and
+// the local file's modification time come from different clocks, so a second of slack keeps a
+// same-moment edit from being treated as stale. When either time is unknown the server wins, because
+// its version is the one every other device already sees.
+fn incoming_wins(root: &Path, rel: &str, r: &Remote) -> bool {
+    let Some(server) = r.modified_at else {
+        return true;
+    };
+    let local = safe(root, rel)
+        .ok()
+        .and_then(|path| modified(&path))
+        .map(DateTime::<Utc>::from);
+    match local {
+        Some(local) => server + chrono::Duration::seconds(1) >= local,
+        None => true,
     }
 }
 
@@ -824,11 +821,6 @@ pub fn push(
         prune_activity(&mut rt.snapshot.activity, item.created);
         if level == "Error" {
             upsert(&mut rt.snapshot.failed, item.clone(), 100);
-        }
-        if category == "Conflict" && !item.saved_as.is_empty() {
-            // Only a real preserved copy belongs on the Conflicts page. The "file is open,
-            // retrying" warning carries no saved_as and no action, so it stays in the feed.
-            upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
         }
         let _ = append_log(&item);
         save_history(&rt.snapshot);
@@ -1309,7 +1301,7 @@ fn take_deletion(
 // Windows reports a file held open by another process as "os error 32"; some editors surface it as
 // access denied instead. Both clear once the file is closed, so the path is retried next cycle.
 // Elsewhere access denied is the file's own permissions and no retry changes that — treating it as
-// transient there made every cycle add another conflict copy of the same unreadable file.
+// transient there made every cycle re-report the same unreadable file.
 fn is_transient_io_error(error: &std::io::Error) -> bool {
     if error.kind() == ErrorKind::NotFound {
         return true;
@@ -1773,8 +1765,8 @@ fn full_reconcile(
         // The listing above was taken before those files landed. Reconciling against it reported
         // every fresh download as missing locally, which the delete arm read as "the user removed
         // it" and mirrored to the server: on 2026-12-04 one re-bind tombstoned 23 files this way
-        // (and 62 the day before), then preserved the local copies as conflicts. List the folder
-        // again so this cycle reconciles against what is actually on disk now.
+        // (and 62 the day before). List the folder again so this cycle reconciles against what is
+        // actually on disk now.
         scan = scan_local(settings, root, shared, app);
         scan.baseline = state.baseline.clone();
     }
@@ -1896,30 +1888,38 @@ fn full_reconcile(
                     },
                 );
             }
-            (None, Some((p, _)), Some((_, r)), _, _) if !r.deleted => {
-                if !conflict(root, &p, shared, app)? {
-                    continue;
+            // Both sides created the same path independently. Neither copy is set aside: the newer
+            // write simply replaces the older one.
+            (None, Some((p, h)), Some((_, r)), _, _) if !r.deleted => {
+                if incoming_wins(root, &p, &r) {
+                    download(
+                        client, auth, settings, root, &p, &r, &mut state, key, shared, app,
+                        &limiter,
+                    )?;
+                } else {
+                    upload(
+                        client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
+                        shared, app, &limiter,
+                    )?;
                 }
-                download(
-                    client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
-                )?;
             }
-            (Some(_), Some((p, h)), Some((rp, r)), true, false) if !r.deleted => {
-                if let Err(error) = upload(
+            (Some(_), Some((p, h)), Some((_rp, r)), true, false) if !r.deleted => {
+                match upload(
                     client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key, shared,
                     app, &limiter,
                 ) {
-                    if !is_precondition_failed(&error) {
-                        return Err(error);
+                    Ok(()) => {}
+                    Err(error) if !is_precondition_failed(&error) => return Err(error),
+                    Err(_) => {
+                        // The server moved on between the manifest and this upload. Pull what it
+                        // holds now; the edit stays a local change and is uploaded when it settles.
+                        download(
+                            client, auth, settings, root, &p, &r, &mut state, key, shared, app,
+                            &limiter,
+                        )?;
                     }
-                    if !conflict(root, &p, shared, app)? {
-                        continue;
-                    }
-                    download(
-                        client, auth, settings, root, &rp, &r, &mut state, key, shared, app, &limiter,
-                    )?;
                 }
-            },
+            }
             (Some(_), None, Some((p, r)), true, false) if !r.deleted => {
                 // take_deletion already holds back a path whose bytes reappeared in the same folder:
                 // that is a move, and deleting the old name would drop the only server copy. Any
@@ -1948,24 +1948,55 @@ fn full_reconcile(
             (Some(_), _, Some((p, r)), false, true) if !r.deleted => download(
                 client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
             )?,
-            (Some(_), Some((p, _)), Some((_, r)), true, true) if !r.deleted => {
-                if !conflict(root, &p, shared, app)? {
-                    continue;
+            // Both sides changed. The newer write wins; no copy is set aside and nothing is left for
+            // the user to resolve.
+            (Some(_), Some((p, h)), Some((_, r)), true, true) if !r.deleted => {
+                if incoming_wins(root, &p, &r) {
+                    download(
+                        client, auth, settings, root, &p, &r, &mut state, key, shared, app,
+                        &limiter,
+                    )?;
+                } else {
+                    upload(
+                        client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
+                        shared, app, &limiter,
+                    )?;
                 }
-                download(
-                    client, auth, settings, root, &p, &r, &mut state, key, shared, app, &limiter,
+            }
+            // Both sides changed and the server removed its copy. A stale delete must not erase a
+            // newer local edit, so the later of the two writes decides.
+            (Some(_), Some((p, h)), Some((_, r)), true, true) if r.deleted => {
+                if incoming_wins(root, &p, &r) {
+                    match fs::remove_file(safe(root, &p)?) {
+                        Ok(()) => {
+                            push(shared, app, "Info", "Delete", &p, "Deleted");
+                            state.baseline.remove(key);
+                        }
+                        // Open in another program: keep the baseline entry so the next cycle
+                        // retries instead of forgetting the deletion.
+                        Err(e) => push(
+                            shared,
+                            app,
+                            "Error",
+                            "Delete",
+                            &p,
+                            format!("Cannot delete file (is it open?): {e}"),
+                        ),
+                    }
+                } else {
+                    upload(
+                        client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
+                        shared, app, &limiter,
+                    )?;
+                }
+            }
+            // The path is gone from the server entirely (no tombstone to compare against). There is
+            // no server copy to compete with, so the local edit simply becomes the current version.
+            (Some(_), Some((p, h)), None, true, true) => {
+                upload(
+                    client, auth, settings, root, &p, &h, None, &mut state, key, shared, app,
+                    &limiter,
                 )?;
-            }
-            (Some(_), Some((p, _)), Some((_, r)), true, true) if r.deleted => {
-                // Keeping the baseline entry makes the next cycle retry once the file is closed.
-                if conflict(root, &p, shared, app)? {
-                    state.baseline.remove(key);
-                }
-            }
-            (Some(_), Some((p, _)), None, true, true) => {
-                if conflict(root, &p, shared, app)? {
-                    state.baseline.remove(key);
-                }
             }
             // Gone locally and already deleted on the server: nothing to send, just forget it.
             // Without this the stale baseline version survives and later triggers a 412 delete.
@@ -2086,6 +2117,7 @@ fn incremental_reconcile(
                         size: -1,
                         deleted: false,
                         is_directory: false,
+                        modified_at: ch.modified_at,
                     };
                     let local_path = state
                         .baseline
@@ -2107,19 +2139,20 @@ fn incremental_reconcile(
                     } else if is_echo_of_recorded_version(state.baseline.get(&key), &ch.version) {
                         // The server is echoing the very version recorded a moment ago by an upload
                         // whose file changed mid-transfer. The local bytes are newer than that
-                        // snapshot, so downloading or preserving them as a conflict would throw the
-                        // edit away. Leave the path for the upload pass to settle.
+                        // snapshot, so downloading them would throw the edit away. Leave the path
+                        // for the upload pass to settle.
+                    } else if local_differs_from_baseline(root, &local_path, state.baseline.get(&key))?
+                        && !incoming_wins(root, &local_path, &remote)
+                    {
+                        // This device's edit is the later write. The upload pass below sends it, so
+                        // the server change must not land on top of it.
+                        log_line(
+                            "Info",
+                            "Download",
+                            &ch.path,
+                            "Kept the newer local copy instead of the server change",
+                        );
                     } else {
-                        if local_conflicts_with_remote(
-                            root,
-                            &local_path,
-                            state.baseline.get(&key),
-                            Some(&remote.hash),
-                        )? && !conflict(root, &local_path, shared, app)?
-                        {
-                            // The local copy is open: leave it alone and retry the whole path.
-                            continue;
-                        }
                         download(
                             client, auth, settings, root, &ch.path, &remote, &mut state, &key,
                             shared, app, &limiter,
@@ -2165,13 +2198,37 @@ fn incremental_reconcile(
                         .map(|b| baseline_path(b, &key).to_string())
                         .unwrap_or_else(|| ch.path.clone());
                     let local_path = safe(root, &rel)?;
-                    // Only delete when the local bytes are still the synchronized ones; anything
-                    // else means an edit that must survive the remote delete.
-                    let locked = if local_conflicts_with_remote(root, &rel, baseline, None)? {
-                        // conflict() returning false means the file is open: its bytes are still
-                        // there, so treat the path as locked instead of lying about having saved it.
-                        !conflict(root, &rel, shared, app)?
-                    } else if local_path.exists() {
+                    // Both sides may have written since the last sync. A local edit newer than the
+                    // server delete is the later write, so it survives by going back up instead of
+                    // being erased here.
+                    if local_differs_from_baseline(root, &rel, baseline)?
+                        && !incoming_wins(
+                            root,
+                            &rel,
+                            &Remote {
+                                version: ch.version.clone(),
+                                hash: String::new(),
+                                size: -1,
+                                deleted: true,
+                                is_directory: false,
+                                modified_at: ch.modified_at,
+                            },
+                        )
+                    {
+                        let current = hash(&local_path).map_err(|e| e.to_string())?;
+                        // The tombstone version is what the server still holds for this path, so the
+                        // new bytes replace the deletion instead of being refused as a duplicate.
+                        upload(
+                            client, auth, settings, root, &rel, &current, Some(&ch.version),
+                            &mut state, &key, shared, app, &limiter,
+                        )?;
+                        if !ch.change_id.is_empty() {
+                            state.cursor = ch.change_id.clone();
+                        }
+                        save_state(settings, &state)?;
+                        continue;
+                    }
+                    let locked = if local_path.exists() {
                         match fs::remove_file(&local_path) {
                             Ok(()) => {
                                 push(shared, app, "Info", "Delete", &ch.path, "Deleted");
@@ -2213,24 +2270,35 @@ fn incremental_reconcile(
                     let old = safe(root, &ch.from)?;
                     let new = safe(root, &ch.path)?;
                     if old.exists() && old != new {
-                        // A rename takes over the destination name. If this device already holds
-                        // different bytes there, the rename would overwrite them without a word.
-                        // Preserve them as a conflict copy first; identical content needs no copy.
+                        // A rename takes over the destination name. When this device wrote newer
+                        // bytes there, that write is the later one: moving the source over it would
+                        // silently drop the newer content, so the local file stays and is uploaded.
                         if !ch.is_directory
                             && new.is_file()
                             && !local_matches_hash(root, &ch.path, &ch.hash)
-                            && !conflict(root, &ch.path, shared, app)?
+                            && !incoming_wins(
+                                root,
+                                &ch.path,
+                                &Remote {
+                                    version: ch.version.clone(),
+                                    hash: ch.hash.clone(),
+                                    size: -1,
+                                    deleted: false,
+                                    is_directory: false,
+                                    modified_at: ch.modified_at,
+                                },
+                            )
                         {
-                            // The destination is open: moving the source over it would erase the
-                            // open file. Leave both names alone and retry next cycle.
-                            push(
-                                shared,
-                                app,
-                                "Warning",
+                            log_line(
+                                "Info",
                                 "Moved",
                                 &ch.path,
-                                "Move held back: destination file is open",
+                                "Kept the newer local file at the destination instead of the move",
                             );
+                            if !ch.change_id.is_empty() {
+                                state.cursor = ch.change_id.clone();
+                            }
+                            save_state(settings, &state)?;
                             continue;
                         }
                         match fs::rename(&old, &new) {
@@ -2299,6 +2367,7 @@ fn incremental_reconcile(
                             size: -1,
                             deleted: false,
                             is_directory: false,
+                            modified_at: ch.modified_at,
                         };
                         download(
                             client, auth, settings, root, &ch.path, &remote, &mut state, &key,
@@ -2376,17 +2445,26 @@ fn incremental_reconcile(
                 continue;
             }
             if let Some(r) = r_opt {
-                if !conflict(root, p, shared, app)? {
-                    continue;
-                }
                 let remote = Remote {
                     version: r.version.clone(),
                     hash: r.hash.clone(),
                     size: -1,
                     deleted: false,
                     is_directory: r.is_directory,
+                    modified_at: r.modified_at,
                 };
-                download(client, auth, settings, root, &r.path, &remote, &mut state, key, shared, app, &limiter)?;
+                if incoming_wins(root, p, &remote) {
+                    download(
+                        client, auth, settings, root, &r.path, &remote, &mut state, key, shared,
+                        app, &limiter,
+                    )?;
+                } else {
+                    // This device wrote later, so its bytes become the server's current version.
+                    upload(
+                        client, auth, settings, root, p, h, Some(&r.version), &mut state, key,
+                        shared, app, &limiter,
+                    )?;
+                }
                 continue;
             }
             // No row explains the rejection: the baseline version is behind the server. Ask for the
@@ -2448,6 +2526,7 @@ fn incremental_reconcile(
                         size: -1,
                         deleted: false,
                         is_directory: false,
+                        modified_at: None,
                     };
                     delete_remote(client, auth, settings, &path, &remote, &mut state, &key, shared, app)?;
                 }
@@ -3114,9 +3193,11 @@ fn download(
         offset = 0;
     }
     if offset > 0 && offset == r.size.max(0) as u64 {
-        if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&r.hash))?
-            && !conflict(root, p, shared, app)?
-        {
+        // The local file changed since the last sync and is newer than this version: that edit is
+        // the later write, so the finished part is stale litter rather than a replacement.
+        if local_differs_from_baseline(root, p, st.baseline.get(k))? && !incoming_wins(root, p, r) {
+            let _ = fs::remove_file(&part);
+            log_line("Info", "Download", p, "Kept the newer local copy");
             return Ok(());
         }
         if let Err(e) = install_file(&part, &target) {
@@ -3207,14 +3288,11 @@ fn download(
         push(shared, app, "Warning", "Download", p, "Downloaded bytes did not match; retrying next cycle");
         return Ok(());
     }
-    // An edit may have landed while the transfer ran. Re-check right before replacing the file so
-    // newer local bytes are preserved instead of being overwritten by this download.
-    if local_conflicts_with_remote(root, p, st.baseline.get(k), Some(&actual))?
-        && !conflict(root, p, shared, app)?
-    {
-        // The file is open, so its local edit could not be moved aside. Keep the finished part: the
-        // next cycle checks it again and installs it as soon as the app releases the file.
-        push(shared, app, "Warning", "Download", p, "Local file is open; retrying next cycle");
+    // An edit may have landed while the transfer ran. Re-check right before replacing the file so a
+    // newer local write is not overwritten by bytes that are already out of date.
+    if local_differs_from_baseline(root, p, st.baseline.get(k))? && !incoming_wins(root, p, r) {
+        let _ = fs::remove_file(&part);
+        log_line("Info", "Download", p, "Kept the newer local copy");
         return Ok(());
     }
     if let Err(e) = install_file(&part, &target) {
@@ -3325,14 +3403,6 @@ fn adopt_server_spelling(
     Ok(())
 }
 
-// is_conflict_name reports whether preserve_local wrote this name. Such a copy holds exactly the
-// bytes of the file it was made from, so the content match below would pair it with that file and
-// send the preservation to the server as a move — which tombstones the original name everywhere.
-fn is_conflict_name(path: &str) -> bool {
-    let leaf = path.rsplit('/').next().unwrap_or(path);
-    leaf.contains(" (conflict ")
-}
-
 // planned_renames pairs a local rename with the baseline entry it took over. A rename reaches the
 // scan as two independent facts — an untracked file under the new name and a tracked file that
 // disappeared — so without this the cycle reports an upload plus a remote delete for what the user
@@ -3353,10 +3423,8 @@ fn planned_renames(
         by_hash.entry(b.hash.to_lowercase()).or_default().push((old_key, b));
     }
     let mut plan: HashMap<String, (String, Baseline)> = HashMap::new();
-    for (key, (p, hash)) in local {
-        // A preserved conflict copy holds the bytes of the file it came from; pairing it with that
-        // file would report the preservation as a move and tombstone the original name.
-        if st.baseline.contains_key(key) || is_conflict_name(p) {
+    for (key, (_p, hash)) in local {
+        if st.baseline.contains_key(key) {
             continue;
         }
         let Some(candidates) = by_hash.get(&hash.to_lowercase()) else {
@@ -3394,7 +3462,7 @@ fn planned_folder_moves(
     }
     let mut plan: HashMap<String, (String, Baseline)> = HashMap::new();
     for (key, (p, hash)) in local {
-        if st.baseline.contains_key(key) || is_conflict_name(p) {
+        if st.baseline.contains_key(key) {
             continue;
         }
         let Some(candidates) = by_hash.get(&hash.to_lowercase()) else {
@@ -3488,205 +3556,6 @@ fn delete_remote(
     push(shared, app, "Info", "Delete", p, "Deleted remotely");
     Ok(())
 }
-// resolve_conflict applies the user's choice for one preserved copy. "keep_mine" restores the
-// preserved bytes over the server version and queues them for upload; "keep_server" discards the
-// preserved copy. Both only touch the two known paths, never a guessed filename.
-pub fn resolve_conflict(
-    shared: &Shared,
-    app: &AppHandle,
-    path: &str,
-    action: &str,
-) -> Result<(), String> {
-    let (settings, saved_as) = {
-        let rt = shared.lock().map_err(|e| e.to_string())?;
-        let key = path.to_lowercase();
-        let saved = rt
-            .snapshot
-            .conflicts
-            .iter()
-            .find(|x| x.path.to_lowercase() == key)
-            .map(|x| x.saved_as.clone())
-            .unwrap_or_default();
-        (rt.snapshot.settings.clone(), saved)
-    };
-    if saved_as.is_empty() {
-        return Err("This conflict has no preserved copy on disk.".into());
-    }
-    let root = fs::canonicalize(&settings.sync_folder).map_err(|e| e.to_string())?;
-    apply_conflict_choice(&root, path, &saved_as, action)?;
-    if action == "keep_mine" {
-        if let Ok(mut rt) = shared.lock() {
-            rt.fs_dirty = true;
-        }
-    }
-    note(
-        shared,
-        app,
-        "Info",
-        path,
-        if action == "keep_mine" {
-            "Conflict resolved: kept this device's copy"
-        } else {
-            "Conflict resolved: kept the server copy"
-        },
-    );
-    if let Ok(mut rt) = shared.lock() {
-        let key = path.to_lowercase();
-        rt.snapshot.conflicts.retain(|x| x.path.to_lowercase() != key);
-        let _ = app.emit("state-changed", rt.snapshot.clone());
-    }
-    Ok(())
-}
-
-// apply_conflict_choice moves or removes exactly one preserved copy. "keep_mine" makes the
-// preserved bytes the current file so the next cycle uploads them; "keep_server" drops them.
-fn apply_conflict_choice(root: &Path, path: &str, saved_as: &str, action: &str) -> Result<(), String> {
-    let source = safe(root, saved_as)?;
-    let target = safe(root, path)?;
-    match action {
-        "keep_mine" => {
-            if !source.is_file() {
-                return Err("The preserved copy is no longer on disk.".into());
-            }
-            // Windows rename refuses an existing target, so replace it explicitly. The bytes being
-            // replaced are the server version that already lost this conflict.
-            if target.exists() {
-                fs::remove_file(&target).map_err(|e| e.to_string())?;
-            }
-            fs::rename(&source, &target).map_err(|e| e.to_string())
-        }
-        "keep_server" => {
-            if source.exists() {
-                fs::remove_file(&source).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-        }
-        _ => Err(format!("Unknown conflict action: {action}")),
-    }
-}
-
-// note records a resolution without re-adding a conflict row for the same path.
-fn note(shared: &Shared, app: &AppHandle, level: &str, path: &str, message: &str) {
-    let item = entry(level, "Sync", path, message);
-    if let Ok(mut rt) = shared.lock() {
-        upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
-        let _ = append_log(&item);
-        save_history(&rt.snapshot);
-        let _ = app.emit("state-changed", rt.snapshot.clone());
-    }
-}
-
-// machine_name identifies this device in conflict filenames so a shared folder shows which
-// computer produced a copy. COMPUTERNAME only exists on Windows, so fall back to the hostname.
-fn machine_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .ok()
-        .or_else(|| std::env::var("HOSTNAME").ok())
-        .map(|name| sanitize_machine(&name))
-        .unwrap_or_else(|| "device".into())
-}
-
-// sanitize_machine keeps a conflict filename portable: spaces, dots and slashes in a hostname
-// would otherwise produce awkward or invalid names on another computer.
-fn sanitize_machine(name: &str) -> String {
-    let cleaned: String = name
-        .trim()
-        .chars()
-        .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
-        .collect();
-    if cleaned.is_empty() {
-        "device".into()
-    } else {
-        cleaned
-    }
-}
-
-// What happened to a local edit when it had to be set aside.
-enum Preserved {
-    Saved(String),
-    // The file is open, so its bytes are still in place: the caller must leave this path alone and
-    // retry on a later cycle. The string is the rename error, kept for the activity log.
-    Open(String),
-}
-
-// preserve_local moves one local edit aside to a free conflict name and reports where it landed.
-fn preserve_local(root: &Path, p: &str) -> Result<Preserved, String> {
-    let source = safe(root, p)?;
-    let stem = source
-        .file_stem()
-        .and_then(|x| x.to_str())
-        .unwrap_or("file");
-    let ext = source
-        .extension()
-        .and_then(|x| x.to_str())
-        .map(|x| format!(".{x}"))
-        .unwrap_or_default();
-    let parent = source.parent().ok_or("No parent folder")?;
-    let machine = machine_name();
-    let stamp = Utc::now().format("%Y%m%d-%H%M%S").to_string();
-    for i in 0..1000 {
-        let n = if i == 0 { "".into() } else { format!("-{i}") };
-        let target = parent.join(format!("{stem} (conflict {machine} {stamp}{n}){ext}"));
-        if !target.exists() {
-            // An open file cannot be moved aside. Leave the local copy untouched and retry next
-            // cycle; download/delete callers rely on this to protect local edits.
-            if let Err(error) = fs::rename(&source, &target) {
-                if is_transient_io_error(&error) {
-                    return Ok(Preserved::Open(error.to_string()));
-                }
-                return Err(error.to_string());
-            }
-            return Ok(Preserved::Saved(
-                target
-                    .strip_prefix(root)
-                    .map(|x| x.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default(),
-            ));
-        }
-    }
-    Err("Cannot allocate conflict filename".into())
-}
-
-fn conflict(root: &Path, p: &str, shared: &Shared, app: &AppHandle) -> Result<bool, String> {
-    let source = safe(root, p)?;
-    if !source.exists() {
-        return Ok(true);
-    }
-    let saved_as = match preserve_local(root, p)? {
-        Preserved::Saved(saved_as) => saved_as,
-        // false: the local bytes are still in place. The caller must not overwrite or delete them;
-        // it skips this path and retries on a later cycle.
-        Preserved::Open(error) => {
-            push(
-                shared,
-                app,
-                "Warning",
-                "Conflict",
-                p,
-                format!("File is open; cannot preserve a copy yet: {error}"),
-            );
-            return Ok(false);
-        }
-    };
-    let mut item = entry(
-        "Warning",
-        "Conflict",
-        p,
-        format!(
-            "Conflict preserved as {}",
-            saved_as.rsplit('/').next().unwrap_or(&saved_as)
-        ),
-    );
-    item.saved_as = saved_as;
-    if let Ok(mut rt) = shared.lock() {
-        upsert(&mut rt.snapshot.activity, item.clone(), ACTIVITY_CAP);
-        upsert(&mut rt.snapshot.conflicts, item.clone(), 100);
-        let _ = append_log(&item);
-        let _ = app.emit("state-changed", rt.snapshot.clone());
-    }
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4085,7 +3954,7 @@ mod tests {
     }
 
     #[test]
-    fn routine_rows_expire_but_open_work_does_not() {
+    fn routine_rows_expire_but_a_running_transfer_does_not() {
         let now = 1_700_000_000;
         let aged = |level: &str, category: &str, path: &str, created: i64| {
             let mut item = entry(level, category, path, path);
@@ -4094,26 +3963,18 @@ mod tests {
         };
         let mut running = aged("Info", "Download", "big.bin", now - ACTIVITY_TTL - 1);
         running.active = true;
-        // A preserved copy is work the user still owns; a bare "file is open" warning is not.
-        let mut preserved = aged("Warning", "Conflict", "dup.docx", now - ACTIVITY_TTL - 1);
-        preserved.saved_as = "dup (conflict PC2).docx".into();
         let mut list = vec![
             aged("Info", "Upload", "old.txt", now - ACTIVITY_TTL - 1),
             aged("Info", "Upload", "fresh.txt", now - 10),
             // The Failed tab keeps its own list, so a stale error still leaves the ticker.
             aged("Error", "Download", "locked.docx", now - ACTIVITY_TTL - 1),
             running,
-            preserved,
-            aged("Warning", "Conflict", "open.xlsx", now - ACTIVITY_TTL - 1),
             // Rows persisted before the timestamp existed must not vanish on upgrade.
             aged("Info", "Upload", "legacy.txt", 0),
         ];
         prune_activity(&mut list, now);
         let paths: Vec<&str> = list.iter().map(|x| x.path.as_str()).collect();
-        assert_eq!(
-            paths,
-            vec!["fresh.txt", "big.bin", "dup.docx", "legacy.txt"]
-        );
+        assert_eq!(paths, vec!["fresh.txt", "big.bin", "legacy.txt"]);
     }
 
     #[test]
@@ -4155,7 +4016,6 @@ mod tests {
             settings: settings("https://drive.example.com", "C:\\Sync"),
             activity: vec![],
             failed: vec![],
-            conflicts: vec![],
             checkpoint: None,
             delete_blocked: String::new(),
             needs_setup: false,
@@ -4198,7 +4058,29 @@ mod tests {
             version: "9".into(),
             hash: String::new(),
             is_directory: false,
+            modified_at: None,
         }
+    }
+
+    #[test]
+    fn a_change_row_carries_the_time_the_server_wrote_it() {
+        // The server spells this field `timestamp`. Without the rename it deserialized to None, so
+        // every change looked untimed and the server copy won every tie: a newer local edit was
+        // overwritten instead of being uploaded. See the live race on 2026-12-04.
+        let row: ChangeEntry = serde_json::from_str(
+            r#"{"change_id":"9","path":"a.txt","action":"upload","version":"9","hash":"h",
+                "timestamp":"2026-12-04T06:52:20.733282169Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            row.modified_at,
+            Some("2026-12-04T06:52:20.733282169Z".parse::<DateTime<Utc>>().unwrap())
+        );
+        // A row without one must still parse: an older server omits it entirely.
+        let bare: ChangeEntry =
+            serde_json::from_str(r#"{"change_id":"9","path":"a.txt","action":"delete","version":"9"}"#)
+                .unwrap();
+        assert!(bare.modified_at.is_none());
     }
 
     fn baseline(hash: &str, version: &str, path: &str) -> Baseline {
@@ -4211,10 +4093,23 @@ mod tests {
         fs::write(path, data).unwrap();
     }
 
-    fn hash_of(data: &[u8]) -> String {
-        let mut h = Sha256::new();
-        h.update(data);
-        hex::encode(h.finalize())
+    // A Remote carrying the write time the server reports, which drives every tie-break below.
+    fn remote_at(hash: &str, version: &str, seconds_ago: i64) -> Remote {
+        Remote {
+            version: version.into(),
+            hash: hash.into(),
+            size: 1,
+            deleted: false,
+            is_directory: false,
+            modified_at: Some(Utc::now() - chrono::Duration::seconds(seconds_ago)),
+        }
+    }
+
+    // stamp sets the file's modification time so a test can say which side wrote last.
+    fn stamp(path: &Path, seconds_ago: i64) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(seconds_ago as u64))
+            .unwrap();
     }
 
     #[test]
@@ -4223,148 +4118,74 @@ mod tests {
         write(&root, "a.txt", b"synced");
         let synced = hash(&root.join("a.txt")).unwrap();
         let b = baseline(&synced, "1", "a.txt");
-        let remote = hash_of(b"remote edit");
-        assert!(!local_conflicts_with_remote(&root, "a.txt", Some(&b), Some(&remote)).unwrap());
+        assert!(!local_differs_from_baseline(&root, "a.txt", Some(&b)).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn locally_edited_file_is_preserved_against_a_remote_change() {
+    fn a_local_edit_is_reported_as_a_local_change() {
         let root = temp_dir();
         write(&root, "a.txt", b"synced");
         let b = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
         write(&root, "a.txt", b"local edit");
-        let remote = hash_of(b"remote edit");
-        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&b), Some(&remote)).unwrap());
+        assert!(local_differs_from_baseline(&root, "a.txt", Some(&b)).unwrap());
+        // No baseline, or a tombstone baseline, means the bytes were never synchronized here.
+        assert!(local_differs_from_baseline(&root, "a.txt", None).unwrap());
+        assert!(local_differs_from_baseline(&root, "a.txt", Some(&baseline("", "9", "a.txt"))).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn locally_edited_file_is_preserved_against_a_remote_delete() {
+    fn a_missing_local_file_is_not_a_local_change() {
         let root = temp_dir();
-        write(&root, "a.txt", b"synced");
-        let b = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
-        write(&root, "a.txt", b"local edit");
-        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&b), None).unwrap());
+        assert!(!local_differs_from_baseline(&root, "gone.txt", None).unwrap());
         fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn untracked_local_file_is_never_overwritten() {
+    fn the_newer_write_wins_without_any_conflict_copy() {
+        // PC1 was online and changed a.txt, PC2 edited the same file while offline. Whoever wrote
+        // last simply replaces the older content: no copy is set aside, nothing is asked.
         let root = temp_dir();
-        write(&root, "a.txt", b"created locally");
-        let remote = hash_of(b"created remotely");
-        assert!(local_conflicts_with_remote(&root, "a.txt", None, Some(&remote)).unwrap());
-        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&baseline("", "9", "a.txt")), None)
-            .unwrap());
-        fs::remove_dir_all(root).unwrap();
-    }
+        write(&root, "a.txt", b"local edit on PC2");
+        stamp(&root.join("a.txt"), 60);
 
-    #[test]
-    fn identical_local_edit_is_not_a_conflict() {
-        let root = temp_dir();
-        write(&root, "a.txt", b"synced");
-        let b = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
-        write(&root, "a.txt", b"same edit");
-        let both = hash_of(b"same edit");
-        assert!(!local_conflicts_with_remote(&root, "a.txt", Some(&b), Some(&both)).unwrap());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn local_copy_identical_to_remote_is_adopted_without_a_transfer() {
-        let root = temp_dir();
-        write(&root, "a.txt", b"same bytes");
-        let h = hash_of(b"same bytes");
-        assert!(local_matches_hash(&root, "a.txt", &h));
-        assert!(local_matches_hash(&root, "a.txt", &h.to_uppercase()));
-        assert!(!local_matches_hash(&root, "a.txt", &hash_of(b"other bytes")));
-        assert!(!local_matches_hash(&root, "a.txt", ""));
-        assert!(!local_matches_hash(&root, "gone.txt", &h));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn conflict_choice_keeps_or_discards_only_the_preserved_copy() {
-        let root = temp_dir();
-        fs::write(root.join("a.txt"), b"server").unwrap();
-        fs::write(root.join("a (conflict dev 20260101-000000).txt"), b"mine").unwrap();
-
-        apply_conflict_choice(
-            &root,
-            "a.txt",
-            "a (conflict dev 20260101-000000).txt",
-            "keep_mine",
-        )
-        .unwrap();
-        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"mine");
-        assert!(!root.join("a (conflict dev 20260101-000000).txt").exists());
-
-        fs::write(root.join("a.txt"), b"server again").unwrap();
-        fs::write(root.join("a (conflict dev 20260101-000000).txt"), b"mine").unwrap();
-        apply_conflict_choice(
-            &root,
-            "a.txt",
-            "a (conflict dev 20260101-000000).txt",
-            "keep_server",
-        )
-        .unwrap();
-        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"server again");
-        assert!(!root.join("a (conflict dev 20260101-000000).txt").exists());
-
-        assert!(apply_conflict_choice(&root, "a.txt", "../escape.txt", "keep_mine").is_err());
-        assert!(apply_conflict_choice(&root, "a.txt", "a (conflict dev 20260101-000000).txt", "bogus").is_err());
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn offline_edit_survives_a_reconnect_that_brings_a_newer_server_edit() {
-        // The reported case: PC1 was online and changed a.txt, PC2 was offline and edited the same
-        // file, then PC2 reconnects. PC2's bytes must end up in a conflict copy while the canonical
-        // path carries the server version — never overwritten, never silently lost.
-        let root = temp_dir();
-        write(&root, "a.txt", b"synced");
-        let synced = baseline(&hash(&root.join("a.txt")).unwrap(), "1", "a.txt");
-        write(&root, "a.txt", b"local edit offline on PC2");
-
-        // What the manifest reports for a.txt after PC1's edit.
-        let remote = hash_of(b"server edit from PC1");
-        assert!(local_conflicts_with_remote(&root, "a.txt", Some(&synced), Some(&remote)).unwrap());
-
-        let saved_as = match preserve_local(&root, "a.txt").unwrap() {
-            Preserved::Saved(saved_as) => saved_as,
-            Preserved::Open(error) => panic!("unexpected open-file error: {error}"),
+        // The server version was written two minutes ago, so the local edit is the later write.
+        assert!(!incoming_wins(&root, "a.txt", &remote_at("h1", "2", 120)));
+        // A server version written just now is newer than this device's edit.
+        assert!(incoming_wins(&root, "a.txt", &remote_at("h2", "3", 0)));
+        // Equal moments stay on the server copy: one second of slack absorbs clock skew.
+        assert!(incoming_wins(&root, "a.txt", &remote_at("h3", "4", 60)));
+        // A version with no time at all cannot be compared, so the server copy is taken.
+        let untimed = Remote {
+            version: "5".into(),
+            hash: "h4".into(),
+            size: 1,
+            deleted: false,
+            is_directory: false,
+            modified_at: None,
         };
-        assert!(!root.join("a.txt").exists());
+        assert!(incoming_wins(&root, "a.txt", &untimed));
+        // A missing local file never wins: there is no local write to keep.
+        assert!(incoming_wins(&root, "gone.txt", &remote_at("h5", "6", 600)));
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        // download() then writes the server version to the canonical path.
-        write(&root, "a.txt", b"server edit from PC1");
-        assert_eq!(fs::read(root.join(&saved_as)).unwrap(), b"local edit offline on PC2");
-        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"server edit from PC1");
-        // Conflict names stay readable and carry the device, so the user knows whose edit it is.
-        let name = saved_as.rsplit('/').next().unwrap();
-        assert!(name.starts_with("a (conflict "), "unexpected conflict name {name}");
-        assert!(name.ends_with(").txt"), "unexpected conflict name {name}");
-
-        // keep_mine puts PC2's edit back on the canonical path; the next cycle uploads it over the
-        // version it recorded, which is how both edits end up on the server in turn.
-        apply_conflict_choice(&root, "a.txt", &saved_as, "keep_mine").unwrap();
-        assert_eq!(fs::read(root.join("a.txt")).unwrap(), b"local edit offline on PC2");
-        assert!(!root.join(&saved_as).exists());
-
-        // A second conflict at the same second must not reuse or clobber the first copy.
-        let saved = |root: &Path| match preserve_local(root, "a.txt").unwrap() {
-            Preserved::Saved(saved_as) => saved_as,
-            Preserved::Open(error) => panic!("unexpected open-file error: {error}"),
+    #[test]
+    fn a_remote_delete_is_beaten_by_a_newer_local_edit() {
+        // The delete has to carry the moment it was made, or the tie-break cannot work at all.
+        let root = temp_dir();
+        write(&root, "a.txt", b"edited after the server deleted it");
+        stamp(&root.join("a.txt"), 30);
+        let tombstone = Remote {
+            version: "9".into(),
+            hash: String::new(),
+            size: -1,
+            deleted: true,
+            is_directory: false,
+            modified_at: Some(Utc::now() - chrono::Duration::seconds(300)),
         };
-        write(&root, "a.txt", b"another offline edit");
-        let first = saved(&root);
-        write(&root, "a.txt", b"third offline edit");
-        let second = saved(&root);
-        assert_ne!(first, second);
-        assert_eq!(fs::read(root.join(&first)).unwrap(), b"another offline edit");
-        assert_eq!(fs::read(root.join(&second)).unwrap(), b"third offline edit");
-
+        assert!(!incoming_wins(&root, "a.txt", &tombstone));
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -4375,13 +4196,6 @@ mod tests {
         assert!(!is_echo_of_recorded_version(Some(&b), "v2"));
         assert!(!is_echo_of_recorded_version(Some(&baseline("", "9", "a.txt")), "9"));
         assert!(!is_echo_of_recorded_version(None, "v1"));
-    }
-
-    #[test]
-    fn missing_local_file_never_conflicts() {
-        let root = temp_dir();
-        assert!(!local_conflicts_with_remote(&root, "gone.txt", None, None).unwrap());
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -4411,6 +4225,7 @@ mod tests {
             size: 1,
             deleted,
             is_directory: false,
+            modified_at: None,
         };
         assert!(better_remote(&remote("5", false), &remote("9", true)));
         assert!(!better_remote(&remote("9", true), &remote("5", false)));
@@ -4441,31 +4256,6 @@ mod tests {
         // A copy that still exists next to the original is not a rename: both names are real.
         write(&root, "what.pdf", b"same bytes");
         assert!(planned_renames(&settings("http://127.0.0.1:1", ""), &root, &st, &local).is_empty());
-
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn a_preserved_conflict_copy_is_never_reported_as_a_rename() {
-        // The reported case: this device downloaded a conflict copy another machine had made and
-        // applied it under the preserved name. The copy holds exactly the bytes of the vanished
-        // original, so the content match paired them and the server moved the original onto the
-        // conflict name, tombstoning it. Both planners must leave a preserved name alone.
-        let root = temp_dir();
-        let copy = "10. 28 Oktober 2026 - PBI (conflict DESKTOP-C9E21K9 20261203-155226).pdf";
-        write(&root, copy, b"same bytes");
-        let h = hash(&root.join(copy)).unwrap();
-        let mut st = SyncState::default();
-        st.baseline.insert(
-            "10. 28 Oktober 2026 - PBI.pdf".into(),
-            baseline(&h, "28234", "10. 28 Oktober 2026 - PBI.pdf"),
-        );
-        let mut local = BTreeMap::new();
-        local.insert(copy.to_lowercase(), (copy.to_string(), h.clone()));
-
-        let s = settings("http://127.0.0.1:1", "");
-        assert!(planned_renames(&s, &root, &st, &local).is_empty());
-        assert!(planned_folder_moves(&s, &root, &st, &local).is_empty());
 
         fs::remove_dir_all(root).unwrap();
     }
@@ -4793,8 +4583,8 @@ mod tests {
         fs::create_dir_all(&folder).unwrap();
         let local = scan_folder(&defaults(), &folder);
         let remote: BTreeMap<String, (String, Remote)> = [
-            ("a.txt", Remote { hash: "H1".into(), version: "1".into(), size: 3, deleted: false, is_directory: false }),
-            ("sub/b.txt", Remote { hash: "H2".into(), version: "2".into(), size: 3, deleted: false, is_directory: false }),
+            ("a.txt", Remote { hash: "H1".into(), version: "1".into(), size: 3, deleted: false, is_directory: false, modified_at: None }),
+            ("sub/b.txt", Remote { hash: "H2".into(), version: "2".into(), size: 3, deleted: false, is_directory: false, modified_at: None }),
         ]
         .into_iter()
         .map(|(path, r)| (path.to_string(), (path.to_string(), r)))
@@ -4876,6 +4666,7 @@ mod tests {
                 version: "1".into(),
                 hash: String::new(),
                 is_directory: false,
+                modified_at: None,
             },
             ChangeEntry {
                 change_id: "2".into(),
@@ -4885,6 +4676,7 @@ mod tests {
                 version: "2".into(),
                 hash: "h".into(),
                 is_directory: false,
+                modified_at: None,
             },
         ];
         let newest = newest_change(&changes, "a.txt").expect("a row for the path");
@@ -4892,15 +4684,6 @@ mod tests {
         assert_eq!(newest.action, "upload");
         assert_eq!(newest.version, "2");
         assert!(newest_change(&changes, "missing.txt").is_none());
-    }
-
-    #[test]
-    fn machine_names_are_filename_safe() {
-        assert_eq!(sanitize_machine("DESKTOP-7ABC"), "DESKTOP-7ABC");
-        assert_eq!(sanitize_machine("  lev-linux  "), "lev-linux");
-        assert_eq!(sanitize_machine("my mac.local"), "my-mac-local");
-        assert_eq!(sanitize_machine("a/b:c"), "a-b-c");
-        assert_eq!(sanitize_machine("   "), "device");
     }
 
     #[test]
@@ -4913,7 +4696,6 @@ mod tests {
                 entry("Conflict", "Sync", "notes.txt", "Kept both copies"),
             ],
             failed: vec![entry("Error", "Sync", "big.bin", "Upload failed")],
-            conflicts: vec![entry("Conflict", "Sync", "notes.txt", "Kept both copies")],
         };
         write_history(&dir, &history);
         let restored = read_history(&dir);
@@ -4921,7 +4703,6 @@ mod tests {
         assert_eq!(restored.activity.len(), 2);
         assert_eq!(restored.activity[0].path, "docs/a.txt");
         assert_eq!(restored.failed.len(), 1);
-        assert_eq!(restored.conflicts.len(), 1);
         // A missing or damaged file must not stop the app from starting.
         let empty = temp_dir();
         assert!(read_history(&empty).activity.is_empty());

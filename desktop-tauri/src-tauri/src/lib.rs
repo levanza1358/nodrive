@@ -281,7 +281,6 @@ fn reset_client(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot, 
     rt.snapshot.last_sync = None;
     rt.snapshot.activity.clear();
     rt.snapshot.failed.clear();
-    rt.snapshot.conflicts.clear();
     rt.snapshot.checkpoint = None;
     rt.snapshot.needs_setup = true;
     rt.generation += 1;
@@ -297,17 +296,6 @@ fn clear_activity(app: AppHandle, state: State<'_, AppState>) -> Result<Snapshot
     let snapshot = rt.snapshot.clone();
     let _ = app.emit("state-changed", snapshot.clone());
     Ok(snapshot)
-}
-
-#[tauri::command]
-fn resolve_conflict(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    path: String,
-    action: String,
-) -> Result<Snapshot, String> {
-    sync::resolve_conflict(&state.0, &app, &path, &action)?;
-    Ok(state.0.lock().map_err(|e| e.to_string())?.snapshot.clone())
 }
 
 #[tauri::command]
@@ -832,7 +820,6 @@ pub fn run() {
             platform_info,
             server_version,
             release_history,
-            resolve_conflict,
             open_sync_folder,
             open_log,
             open_web,
