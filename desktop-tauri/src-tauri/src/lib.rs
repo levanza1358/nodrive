@@ -127,6 +127,7 @@ fn sign_in(
     state: State<'_, AppState>,
     server_url: String,
     password: String,
+    sync_folder: Option<String>,
 ) -> Result<Snapshot, String> {
     let server_url = server_url.trim().trim_end_matches('/').to_string();
     if server_url.is_empty() {
@@ -136,8 +137,17 @@ fn sign_in(
     if password.is_empty() {
         return Err("Enter the server password".into());
     }
+    // The setup screen offers a folder but may leave it untouched, in which case the default
+    // location applies. It used to have no folder field at all, so a populated default folder made
+    // sign-in fail with "choose an empty folder" and no way to choose one.
+    let chosen = sync_folder.unwrap_or_default();
     let settings = Settings {
         server_url,
+        sync_folder: if chosen.trim().is_empty() {
+            sync::defaults().sync_folder
+        } else {
+            chosen.trim().to_string()
+        },
         ..sync::defaults()
     };
     sync::validate(&settings)?;

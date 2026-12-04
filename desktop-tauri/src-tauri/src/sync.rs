@@ -396,10 +396,9 @@ pub fn ensure_empty_folder(folder: &str) -> Result<(), String> {
         if name.starts_with(".nodrive-") || name.ends_with(".nodrive-part") {
             continue;
         }
-        return Err(
-            "The sync folder must be empty the first time it is linked. Choose an empty folder."
-                .into(),
-        );
+        return Err(format!(
+            "{folder} is not empty. Pick an empty folder for the first sync: existing files are never overwritten or removed."
+        ));
     }
     Ok(())
 }
@@ -1161,11 +1160,20 @@ fn delete_refusal(scan: &Scan) -> Option<String> {
 }
 
 impl DeleteAllowance {
-    fn new(scan: &Scan) -> Self {
+    // A first bind mirrors the server into an empty folder, so every tracked path is new and the
+    // wipe guard below cannot protect anything: it needs a baseline to count against. Nothing may
+    // be deleted on the server during that cycle, because a mistake there is unrecoverable.
+    fn new(scan: &Scan, first_bind: bool) -> Self {
         // The full reason goes to the log once; each held-back path only needs the short label.
         // The only refusal left is an unreadable folder.
-        let blocked = delete_refusal(scan)
-            .map(|_| String::from("Deletion refused: the local folder could not be read completely"));
+        let blocked = if first_bind {
+            Some(String::from(
+                "Deletion refused: this is the first sync, so the server copies are what is being mirrored in",
+            ))
+        } else {
+            delete_refusal(scan)
+                .map(|_| String::from("Deletion refused: the local folder could not be read completely"))
+        };
         DeleteAllowance {
             blocked,
             left: DELETE_BUDGET,
@@ -1218,12 +1226,22 @@ impl DeleteAllowance {
 
 // The delete gate for one cycle: it announces a refusal once, and says why for every path it holds
 // back so the log explains a quiet cycle instead of leaving it unexplained.
-fn deletes_for(scan: &Scan, shared: &Shared, app: &AppHandle) -> DeleteAllowance {
+fn deletes_for(scan: &Scan, first_bind: bool, shared: &Shared, app: &AppHandle) -> DeleteAllowance {
     if let Some(message) = delete_refusal(scan) {
         let path = scan.failed.first().map(|f| f.0.as_str()).unwrap_or_default();
         push(shared, app, "Error", "Sync", path, message);
     }
-    DeleteAllowance::new(scan)
+    if first_bind {
+        push(
+            shared,
+            app,
+            "Info",
+            "Sync",
+            "",
+            "First sync: pulling the server copy in. Nothing is deleted on the server this cycle.",
+        );
+    }
+    DeleteAllowance::new(scan, first_bind)
 }
 
 // A path whose content is still somewhere else in the same folder was moved or renamed, not
@@ -1675,8 +1693,6 @@ fn full_reconcile(
     let mut state = load_state(settings)?;
     let mut scan = scan_local(settings, root, shared, app);
     scan.baseline = state.baseline.clone();
-    let local_dirs = &scan.dirs;
-    let local = &scan.files;
     let mut remote_dirs = BTreeMap::new();
     for (path, value) in manifest.directories {
         if is_included(settings, &path) {
@@ -1725,9 +1741,10 @@ fn full_reconcile(
     // A first sync gets its own beginning: the folder is empty, so every file the server holds is
     // pulled in before anything local is looked at. A second device then comes up as a copy of the
     // server instead of uploading placeholders or deleting what it has never seen.
-    if state.baseline.is_empty() {
+    let first_bind = state.baseline.is_empty();
+    if first_bind {
         for (key, (path, entry)) in &remote {
-            if entry.deleted || local.contains_key(key) {
+            if entry.deleted || scan.files.contains_key(key) {
                 continue;
             }
             // One unreadable file must not strand the rest of a fresh install: remember the path,
@@ -1741,7 +1758,16 @@ fn full_reconcile(
             }
             save_state(settings, &state)?;
         }
+        // The listing above was taken before those files landed. Reconciling against it reported
+        // every fresh download as missing locally, which the delete arm read as "the user removed
+        // it" and mirrored to the server: on 2026-12-04 one re-bind tombstoned 23 files this way
+        // (and 62 the day before), then preserved the local copies as conflicts. List the folder
+        // again so this cycle reconciles against what is actually on disk now.
+        scan = scan_local(settings, root, shared, app);
+        scan.baseline = state.baseline.clone();
     }
+    let local_dirs = &scan.dirs;
+    let local = &scan.files;
     let keys: BTreeMap<String, ()> = local
         .keys()
         .chain(remote.keys())
@@ -1749,7 +1775,7 @@ fn full_reconcile(
         .filter(|path| is_included(settings, path))
         .map(|x| (x.clone(), ()))
         .collect();
-    let mut deletes = deletes_for(&scan, shared, app);
+    let mut deletes = deletes_for(&scan, first_bind, shared, app);
     // Local renames go to the server as one move. Doing this before the per-path loop keeps a
     // single user action from being reported as an upload plus a deletion.
     let mut renames = planned_renames(settings, root, &state, local);
@@ -2385,7 +2411,7 @@ fn incremental_reconcile(
         }
     }
     // Detect locally deleted files
-    let mut deletes = deletes_for(&scan, shared, app);
+    let mut deletes = deletes_for(&scan, false, shared, app);
     let to_remove: Vec<String> = state.baseline.keys()
         .filter(|k| !local.contains_key(*k) && !scan.unreadable.contains_key(*k) && is_included(settings, k))
         .cloned()
@@ -3693,7 +3719,7 @@ mod tests {
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         scan.failed.push(("SURAT KELUAR".into(), "denied".into()));
         assert!(delete_refusal(&scan).is_some());
-        assert!(DeleteAllowance::new(&scan).blocked.is_some());
+        assert!(DeleteAllowance::new(&scan, false).blocked.is_some());
     }
 
     // Emptied folder with tracked files: the deletions are the user's own, so they go through.
@@ -3703,7 +3729,7 @@ mod tests {
     fn an_empty_folder_with_a_baseline_lets_server_deletion_through() {
         let scan = Scan::default();
         assert!(delete_refusal(&scan).is_none());
-        assert!(DeleteAllowance::new(&scan).blocked.is_none());
+        assert!(DeleteAllowance::new(&scan, false).blocked.is_none());
         assert!(delete_refusal(&scan).is_none());
     }
 
@@ -3728,12 +3754,32 @@ mod tests {
         );
     }
 
+    // A first bind mirrors the server into an empty folder, so nothing tracked exists yet for the
+    // wipe guard to count against. On 2026-12-04 a re-bind downloaded 23 files, reconciled against
+    // the listing taken before they landed, and mirrored 23 deletions of the very files it had just
+    // pulled in. Deletion must be closed for that one cycle.
+    #[test]
+    fn the_first_bind_never_deletes_on_the_server() {
+        let mut scan = Scan::default();
+        scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        assert!(delete_refusal(&scan).is_none());
+        let mut deletes = DeleteAllowance::new(&scan, true);
+        assert!(deletes.allow().is_some());
+    }
+
+    #[test]
+    fn a_bind_with_a_baseline_may_still_delete() {
+        let mut scan = Scan::default();
+        scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
+        assert!(DeleteAllowance::new(&scan, false).allow().is_none());
+    }
+
     #[test]
     fn an_unreadable_folder_blocks_deletion() {
         let mut broken = Scan::default();
         broken.failed.push(("QUOTATION".into(), "denied".into()));
         assert!(delete_refusal(&broken).is_some());
-        assert!(DeleteAllowance::new(&broken).blocked.is_some());
+        assert!(DeleteAllowance::new(&broken, false).blocked.is_some());
     }
 
     #[test]
@@ -3741,7 +3787,7 @@ mod tests {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
         assert!(delete_refusal(&scan).is_none());
-        assert!(DeleteAllowance::new(&scan).blocked.is_none());
+        assert!(DeleteAllowance::new(&scan, false).blocked.is_none());
     }
 
     #[test]
@@ -3787,7 +3833,7 @@ mod tests {
     fn deletion_budget_defers_the_rest() {
         let mut scan = Scan::default();
         scan.files.insert("a.txt".into(), ("a.txt".into(), "h".into()));
-        let mut deletes = DeleteAllowance::new(&scan);
+        let mut deletes = DeleteAllowance::new(&scan, false);
         for _ in 0..DELETE_BUDGET {
             assert!(deletes.allow().is_none());
         }
@@ -3805,7 +3851,7 @@ mod tests {
                 Baseline { hash: "h".into(), version: "1".into(), path: name.into() },
             );
         }
-        assert!(DeleteAllowance::new(&scan).wipes(&scan));
+        assert!(DeleteAllowance::new(&scan, false).wipes(&scan));
 
         // One deletion in ten is a cleanup, not a wipe.
         let mut one = Scan::default();
@@ -3818,14 +3864,14 @@ mod tests {
                 Baseline { hash: "h".into(), version: "1".into(), path: name.into() },
             );
         }
-        assert!(!DeleteAllowance::new(&one).wipes(&one));
+        assert!(!DeleteAllowance::new(&one, false).wipes(&one));
     }
 
     #[test]
     fn a_blocked_cycle_allows_no_deletions() {
         let mut scan = Scan::default();
         scan.failed.push(("QUOTATION".into(), "denied".into()));
-        let mut deletes = DeleteAllowance::new(&scan);
+        let mut deletes = DeleteAllowance::new(&scan, false);
         assert!(deletes.allow().is_some());
     }
 

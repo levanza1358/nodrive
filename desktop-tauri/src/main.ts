@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
 import "./styles.css";
 import logo from "./assets/logo.png";
 import { icon } from "./assets/icons";
@@ -166,6 +167,9 @@ root.innerHTML = `
       <label for="setupPassword">Password</label>
       <div class="password-field"><input id="setupPassword" name="setupPassword" type="password" autocomplete="current-password" required><button id="setupShowPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div>
       <p class="field-help">Stored in <span id="setupSecretStore">this computer's credential store</span>. This window will not open again.</p>
+      <label for="setupFolder">Sync folder</label>
+      <div class="setup-folder-row"><input id="setupFolder" name="setupFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" autocomplete="off"><button id="setupBrowse" class="button secondary" type="button">Choose…</button></div>
+      <p class="field-help">Must be empty the first time. Files already there are never touched, but the folder cannot be mirrored over them.</p>
       <div id="setupError" class="setup-error hidden" role="alert"></div>
       <div class="form-actions"><button id="setupSubmit" class="button primary" type="submit">Sign in</button><span id="setupResult" class="test-result" aria-live="polite"></span></div>
     </form>
@@ -519,6 +523,7 @@ async function submitSetup(event: SubmitEvent) {
     const value = await invoke<Snapshot>("sign_in", {
       serverUrl: element<HTMLInputElement>("setupServerUrl").value.trim(),
       password: element<HTMLInputElement>("setupPassword").value,
+      syncFolder: element<HTMLInputElement>("setupFolder").value.trim() || null,
     });
     render(value);
     toast("Signed in. Files are syncing in the NoDrive folder.");
@@ -585,6 +590,12 @@ document.querySelectorAll<HTMLButtonElement>("[data-filter]").forEach((button) =
 
 element("syncButton").addEventListener("click", toggleSync);
 element("setupForm").addEventListener("submit", submitSetup);
+// The folder field is typed or browsed; a picked folder wins, and cancelling the picker leaves
+// whatever the user already typed alone.
+element("setupBrowse").addEventListener("click", async () => {
+  const picked = await open({ directory: true, multiple: false, title: "Choose the NoDrive sync folder" });
+  if (typeof picked === "string" && picked) element<HTMLInputElement>("setupFolder").value = picked;
+});
 element("setupShowPassword").addEventListener("click", () => {
   const input = element<HTMLInputElement>("setupPassword");
   input.type = input.type === "password" ? "text" : "password";
@@ -658,6 +669,10 @@ async function initialize() {
     element("autostartLabel").textContent = info.autostart;
     element("autostartResetHint").textContent = info.autostart.toLowerCase();
     element<HTMLInputElement>("syncFolder").placeholder = syncFolderPlaceholder();
+    // Prefill the setup folder with the location the app would use on its own, so sign-in works
+    // without touching the field while still letting the user pick another folder.
+    const setupFolder = element<HTMLInputElement>("setupFolder");
+    if (!setupFolder.value) setupFolder.value = info.suggested_folder;
     element("setupSecretStore").textContent = info.secret_store;
     element<HTMLInputElement>("setupServerUrl").placeholder = "https://drive.example.com";
   } catch {
