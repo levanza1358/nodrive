@@ -227,8 +227,7 @@ Installer Windows di halaman **[Releases](https://git.miraya.my.id/kmzway000/nod
 | File | Isi |
 | --- | --- |
 | `NoDrive.exe` | Portable, tanpa instalasi |
-| `NoDrive_0.1.0_x64-setup.exe` | Installer NSIS (per-user) |
-| `NoDrive_0.1.0_x64_en-US.msi` | Installer MSI |
+| `NoDrive_<version>_x64-setup.exe` | Installer (per-user). Cukup pakai yang ini |
 | `SHA256SUMS-windows.txt` | Checksum |
 
 Linux: `dist/nodrive` (portable) atau paket `.deb` / `.rpm` dari `scripts/build-client-linux.sh`.

@@ -1,9 +1,13 @@
 [package]
 name = "nodrive"
-version = "0.6.5"
+version = "0.6.6"
 description = "NoDrive desktop sync client"
 authors = ["NoDrive"]
 edition = "2021"
+# src/bin/recover_move.rs is a second binary. Without this the bundler chose between them by
+# itself and shipped 0.6.5 with recover_move.exe as the main binary: shortcuts launched that tool,
+# which needs a sync-folder argument, so the app flashed and exited. This names the real client.
+default-run = "nodrive"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

@@ -50,8 +50,15 @@ jobs:
           $release = "src-tauri/target/release"
           $out = "..\dist"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
+          # The crate also builds src/bin/recover_move.rs, and 0.6.5 bundled that tool as the main
+          # binary: every shortcut launched a program needing an argument, so the app flashed and
+          # exited. Refuse to publish an installer that does not point at the client.
+          $nsi = "$release/nsis/x64/installer.nsi"
+          $main = (Select-String -Path $nsi -Pattern 'MAINBINARYNAME "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          if ($main -ne "nodrive") { throw "installer would run $main.exe instead of nodrive.exe" }
           Copy-Item "$release/nodrive.exe" "$out/NoDrive.exe" -Force
-          Get-ChildItem "$release/bundle" -Recurse -Include *.msi, *-setup.exe |
+          # NSIS setup only: an MSI installs to another folder and would leave two copies of the app.
+          Get-ChildItem "$release/bundle" -Recurse -Include *-setup.exe |
             ForEach-Object { Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
           Get-ChildItem $out -File | Format-Table Name, Length, LastWriteTime
 
@@ -61,7 +68,7 @@ jobs:
           $out = "..\dist"
           if (Test-Path "$out/SHA256SUMS-windows.txt") { Remove-Item "$out/SHA256SUMS-windows.txt" }
           Get-ChildItem $out -File |
-            Where-Object { $_.Name -eq 'NoDrive.exe' -or $_.Name -like '*-setup.exe' -or $_.Name -like '*.msi' } |
+            Where-Object { $_.Name -eq 'NoDrive.exe' -or $_.Name -like '*-setup.exe' } |
             ForEach-Object {
               $h = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower()
               "$h  $($_.Name)" | Out-File -Append -Encoding utf8NoBOM "$out/SHA256SUMS-windows.txt"
@@ -74,7 +81,6 @@ jobs:
           path: |
             dist/NoDrive.exe
             dist/*-setup.exe
-            dist/*.msi
             dist/SHA256SUMS-windows.txt
           if-no-files-found: error
 
@@ -86,7 +92,6 @@ jobs:
           files: |
             dist/NoDrive.exe
             dist/*-setup.exe
-            dist/*.msi
             dist/SHA256SUMS-windows.txt
 
   server-linux:

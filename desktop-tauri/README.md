@@ -82,7 +82,6 @@ All shipped artifacts land in one fixed location, `dist/` at the repository root
 |---|---|
 | Portable executable | `dist\NoDrive.exe` |
 | NSIS installer | `dist\NoDrive_<version>_x64-setup.exe` |
-| MSI installer | `dist\NoDrive_<version>_x64_en-US.msi` |
 
 The script stops running clients first, bumps the patch version (see
 `scripts/bump-version.mjs`, which keeps `tauri.conf.json`, `package.json`, and

@@ -150,7 +150,10 @@ fn notes(list: Vec<Release>) -> Vec<ReleaseNote> {
 
 fn install(release: &Release, version: &str) -> Result<(), String> {
     let setup = asset(release, &format!("NoDrive_{version}_x64-setup.exe"))?;
-    let sums = asset(release, "SHA256SUMS-windows.txt")?;
+    // The release carries one checksum file; CI names it SHA256SUMS-windows.txt while the local
+    // release script writes SHA256SUMS.txt. Accept either rather than skip an update over a name.
+    let sums = asset(release, "SHA256SUMS-windows.txt")
+        .or_else(|_| asset(release, "SHA256SUMS.txt"))?;
     let dir = staging_dir()?;
     let exe = dir.join(&setup.name);
 

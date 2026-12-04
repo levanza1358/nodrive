@@ -233,8 +233,7 @@ page (v0.1.0):
 | File | Contents |
 | --- | --- |
 | `NoDrive.exe` | Portable, no installation |
-| `NoDrive_0.1.0_x64-setup.exe` | NSIS installer (per-user) |
-| `NoDrive_0.1.0_x64_en-US.msi` | MSI installer |
+| `NoDrive_<version>_x64-setup.exe` | Installer (per-user). This is the only one to use |
 | `SHA256SUMS-windows.txt` | Checksums |
 
 Linux: `dist/nodrive` (portable) or the `.deb` / `.rpm` packages from

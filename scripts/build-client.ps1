@@ -27,8 +27,18 @@ $release = Join-Path $root "desktop-tauri\src-tauri\target\release"
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 Get-ChildItem $out -File -ErrorAction SilentlyContinue | Remove-Item -Force
 
+# The crate also builds src/bin/recover_move.rs. 0.6.5 shipped with that tool as the main binary,
+# so the shortcuts launched a program that needs a sync-folder argument: the window flashed and the
+# process exited. tauri.conf.json now names the binary; refuse to ship if the installer disagrees.
+$nsi = Join-Path $root "desktop-tauri\src-tauri\target\release\nsis\x64\installer.nsi"
+if (-not (Test-Path $nsi)) { throw "installer.nsi not generated" }
+$main = (Select-String -Path $nsi -Pattern 'MAINBINARYNAME "([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+if ($main -ne "nodrive") { throw "installer would run $main.exe instead of nodrive.exe" }
+
 Copy-Item (Join-Path $release "nodrive.exe") (Join-Path $out "NoDrive.exe") -Force
-Get-ChildItem (Join-Path $release "bundle") -Recurse -Include *.msi, *.exe -ErrorAction SilentlyContinue |
+# NSIS setup only. The MSI installs to a different folder, so shipping both left the user with two
+# copies of the app and no way to tell which one to open.
+Get-ChildItem (Join-Path $release "bundle") -Recurse -Include *-setup.exe -ErrorAction SilentlyContinue |
     ForEach-Object { Copy-Item $_.FullName (Join-Path $out $_.Name) -Force }
 
 Write-Host "`nClient terbaru ada di: $out"
