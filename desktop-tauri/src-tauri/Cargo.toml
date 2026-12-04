@@ -1,6 +1,6 @@
 [package]
 name = "nodrive"
-version = "0.7.3"
+version = "0.7.4"
 description = "NoDrive desktop sync client"
 authors = ["NoDrive"]
 edition = "2021"

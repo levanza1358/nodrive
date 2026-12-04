@@ -39,6 +39,7 @@ planned in this document.
 | Offline queue | retries with backoff, visible state | retried on next cycle, failed list in UI | done |
 | Disk usage per folder | quota per folder | `folders: [{path,bytes,files}]` in `/api/storage/stats` | done |
 | Bandwidth limit | per-device cap | per-transfer cap, shared limiter | done |
+| Ignore files | lock files, thumbnails, swap, temps | same fixed set as Drive's `ignore_patterns.cc` | done |
 | Scheduled sync | no (always on) | configurable interval | done |
 | Mobile, Stream/Offline | exists | out of scope | — |
 

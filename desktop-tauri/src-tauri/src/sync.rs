@@ -1454,14 +1454,38 @@ fn wildcard(pattern: &[u8], value: &[u8]) -> bool {
 
 // Word, Excel and LibreOffice create a lock file beside every document they open. Syncing those
 // would make an open document look edited on every other device, so they never leave the machine.
-fn is_office_lock(path: &str) -> bool {
+// The rest is the same set Google Drive ignores (`ignore_patterns.cc`): OS thumbnails, editor swap
+// files, and Word's owner-file temps. None of it is content.
+fn is_ignored_file(path: &str) -> bool {
     let name = path.rsplit('/').next().unwrap_or(path);
-    name.starts_with("~$") || (name.starts_with(".~lock.") && name.ends_with('#'))
+    let lower = name.to_lowercase();
+    if name.starts_with("~$") || (name.starts_with(".~lock.") && name.ends_with('#')) {
+        return true;
+    }
+    if matches!(
+        lower.as_str(),
+        ".ds_store" | "icon\r" | "desktop.ini" | "thumbs.db" | ".tmp.driveupload" | ".tmp.drivedownload"
+    ) {
+        return true;
+    }
+    // EFS<n>.tmp and ~RF<hex>.TMP: "file is in use" and Word autosave leftovers.
+    let numbered_temp = |prefix: &str, hex: bool| {
+        lower
+            .strip_prefix(prefix)
+            .and_then(|rest| rest.strip_suffix(".tmp"))
+            .is_some_and(|mid| {
+                !mid.is_empty()
+                    && mid
+                        .chars()
+                        .all(|c| if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() })
+            })
+    };
+    lower.ends_with(".swp") || numbered_temp("efs", false) || numbered_temp("~rf", true)
 }
 
 pub(crate) fn is_included(settings: &Settings, path: &str) -> bool {
     let path = normalized_rule(path);
-    if is_office_lock(&path) {
+    if is_ignored_file(&path) {
         return false;
     }
     let included = settings.include_roots.is_empty()
@@ -2833,7 +2857,7 @@ fn holds_unsynced(root: &Path, folder: &str, state: &SyncState) -> Result<Option
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let rel = format!("{folder}/{name}");
-        if name == ".nodrive" || is_office_lock(&rel) {
+        if name == ".nodrive" || is_ignored_file(&rel) {
             continue;
         }
         let Ok(file_type) = entry.file_type() else {
@@ -4935,15 +4959,25 @@ mod tests {
 
     // Word and LibreOffice leave a lock file beside every open document. Syncing it makes an open
     // file look edited on every other device, so it must be skipped without any user configuration.
+    // The same set Google Drive ignores: locks, OS thumbnails, editor swap files, Word temps.
     #[test]
     fn skips_office_lock_files() {
         let value = settings("https://drive.example.com", "C:\\Sync");
         assert!(!is_included(&value, "Docs/~$LAPORAN PRODUKSI.docx"));
         assert!(!is_included(&value, "Docs/sub/~$Budget.xlsx"));
         assert!(!is_included(&value, "Docs/.~lock.report.odt#"));
+        assert!(!is_included(&value, "Docs/desktop.ini"));
+        assert!(!is_included(&value, "Docs/Thumbs.db"));
+        assert!(!is_included(&value, "Docs/.DS_Store"));
+        assert!(!is_included(&value, "Docs/.notes.txt.swp"));
+        assert!(!is_included(&value, "Docs/~RFa1b2c3.TMP"));
+        assert!(!is_included(&value, "Docs/EFS12345.tmp"));
         assert!(is_included(&value, "Docs/LAPORAN PRODUKSI.docx"));
         // A real document whose name merely ends in ~ is not a lock file.
         assert!(is_included(&value, "Docs/notes~.txt"));
+        // Neither is a name that only looks like a numbered temp.
+        assert!(is_included(&value, "Docs/EFSnotes.tmp"));
+        assert!(is_included(&value, "Docs/~RFdraft.TMP"));
     }
 
     #[test]

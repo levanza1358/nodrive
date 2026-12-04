@@ -88,6 +88,12 @@ Documents/private/*
 
 Filtering is applied to local scans, remote manifest entries, and reconciliation keys. Excluded paths are not transferred or deleted. Paths must be relative and cannot contain empty, `.` or `..` components.
 
+A fixed ignore set is always applied, with no configuration, matching what Google Drive for desktop
+skips (`ignore_patterns.cc`): Office and LibreOffice lock files (`~$*`, `.~lock.*#`), OS thumbnails
+(`desktop.ini`, `Thumbs.db`, `.DS_Store`, `Icon\r`), editor swap files (`*.swp`), Word owner-file
+temps (`~RF<hex>.TMP`), and `EFS<n>.tmp`. An open document therefore does not look edited on every
+other device, and neither side ever sees a lock file as content.
+
 Changing filters can leave previously synchronized files on either side; NoDrive intentionally does not delete newly excluded content.
 
 ## Schedule and bandwidth
