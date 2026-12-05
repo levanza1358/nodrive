@@ -1,4 +1,4 @@
-//! Parity with `server/content_test.go`: content search reads inside a document, the cache follows
+//! Parity with the Go suite that used to live in `server/content_test.go`: content search reads inside a document, the cache follows
 //! the version, and a file past the size cap is never read.
 
 mod common;

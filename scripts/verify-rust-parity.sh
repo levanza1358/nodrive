@@ -4,7 +4,8 @@
 # status, headers and body. Only values that cannot match between two processes are normalised: the
 # issue date, the instance secret, tokens, session ids and timestamps.
 #
-#   GO_BIN   path to the Go server binary   (default /tmp/nodrive-server-go)
+#   GO_BIN   path to an archived Go binary — no longer in the tree
+#            (default /tmp/nodrive-server-go)
 #   RUST_BIN path to the Rust server binary (default server-rs/target/release/nodrive-server)
 #   PORT     base port; the Rust side takes PORT+1 (default 14080)
 #

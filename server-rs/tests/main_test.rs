@@ -1,4 +1,4 @@
-//! Parity with `server/main_test.go` — the core surface: auth, conditional mutations, persistence,
+//! Parity with the Go suite that used to live in `server/main_test.go` — the core surface: auth, conditional mutations, persistence,
 //! folders, trash, versions, case handling, shares, changes, static assets and integrity repair.
 //!
 //! Two porting notes, both because the Go test reached into internals a handler-level test cannot:

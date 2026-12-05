@@ -1,4 +1,4 @@
-//! Parity with `server/office_test.go`: the WOPI host hands out file info, serves the current bytes,
+//! Parity with the Go suite that used to live in `server/office_test.go`: the WOPI host hands out file info, serves the current bytes,
 //! takes a lock and only accepts a save from the lock holder and from the version it granted.
 
 mod common;

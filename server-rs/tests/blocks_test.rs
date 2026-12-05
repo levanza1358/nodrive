@@ -1,4 +1,4 @@
-//! Parity with `server/blocks_test.go`: a delta upload only sends the blocks the server lacks, and a
+//! Parity with the Go suite that used to live in `server/blocks_test.go`: a delta upload only sends the blocks the server lacks, and a
 //! commit refuses bytes that do not hash to what the client promised.
 
 mod common;

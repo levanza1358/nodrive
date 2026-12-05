@@ -1,4 +1,4 @@
-//! Parity with `server/starred_test.go`: a star is idempotent, filtered by deletion, and removable
+//! Parity with the Go suite that used to live in `server/starred_test.go`: a star is idempotent, filtered by deletion, and removable
 //! twice; the recent list shows each path once, newest first.
 
 mod common;

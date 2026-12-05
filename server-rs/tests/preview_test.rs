@@ -1,4 +1,4 @@
-//! Parity with `server/preview_test.go`: a workbook becomes a cell grid, a document becomes text, and
+//! Parity with the Go suite that used to live in `server/preview_test.go`: a workbook becomes a cell grid, a document becomes text, and
 //! anything else is refused rather than half-rendered.
 
 mod common;

@@ -1,4 +1,4 @@
-//! Parity with `server/events_test.go`: the stream opens at the current position, a durable mutation
+//! Parity with the Go suite that used to live in `server/events_test.go`: the stream opens at the current position, a durable mutation
 //! reaches the subscriber, an unchanged save wakes nobody, and the subscriber count is bounded.
 
 mod common;

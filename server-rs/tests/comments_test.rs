@@ -1,4 +1,4 @@
-//! Parity with `server/comments_test.go`: a note is added, listed, resolved (not deleted) and removed
+//! Parity with the Go suite that used to live in `server/comments_test.go`: a note is added, listed, resolved (not deleted) and removed
 //! once; it survives a trash but not a purge.
 
 mod common;

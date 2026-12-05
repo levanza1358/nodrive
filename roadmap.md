@@ -2,7 +2,7 @@
 
 ## Implemented
 
-- [x] CGO-free Go server with durable sync protocol v1.
+- [x] Rust server (axum + tokio, no database) with durable sync protocol v1.
 - [x] Static responsive web file manager with light/dark themes.
 - [x] Tauri 2 Windows desktop mirror client.
 - [x] Conditional mutation, tombstones, persistent cursor, and conflict copies.
@@ -42,7 +42,7 @@
 - [x] Windows installers produced by CI and verified as PE executables.
 - [ ] Repeat full desktop ↔ server ↔ web tests on a clean Windows machine.
 - [ ] Test large files and large directory trees under realistic network conditions.
-- [ ] Run race detection in a CGO-enabled Go environment.
+- [x] Port the Go server to Rust; 105 tests ported, differential parity gate green.
 - [ ] Sign Windows installers and executable for distribution.
 
 ## Future work
