@@ -1726,7 +1726,10 @@ async fn share_password_expiry_limit_and_persistence() {
     let body = created.text();
     assert!(!body.contains("password"), "share response leaked password metadata: {body}");
     let token = created.json()["token"].as_str().unwrap().to_string();
-    assert!(token.len() >= 40, "short token: {token}");
+    // A share link goes into a chat window: 11 characters of base64url, not 43. The response also
+    // carries the path so the client never has to build the URL itself.
+    assert_eq!(token.len(), 11, "share token is not the short form: {token}");
+    assert_eq!(created.json()["url"], format!("/s/{token}"));
 
     let listed = t.send("GET", "/api/shares", "").await;
     let body = listed.text();
@@ -1768,6 +1771,22 @@ async fn share_password_expiry_limit_and_persistence() {
         .send("GET", &format!("/api/public/share/{token}?password=pw"), "")
         .await;
     assert_eq!(expired.status, 404, "expired share accepted");
+
+    // The short form is what the UI copies. Both paths must reach the same share, and the short one
+    // must not be reachable once the download cap is spent.
+    let short = t
+        .send("GET", &format!("/s/{token}?password=pw"), "")
+        .await;
+    assert_eq!(short.status, 404, "exhausted share served on the short path");
+    {
+        let mut meta = t.state.meta.lock().unwrap();
+        let share = meta.shares.get_mut(&token).unwrap();
+        share.downloads = 0;
+        share.expires_at += chrono::Duration::seconds(600);
+    }
+    let short_ok = t.send("GET", &format!("/s/{token}?password=pw"), "").await;
+    assert_eq!(short_ok.status, 200, "short share path failed: {}", short_ok.text());
+    assert_eq!(short_ok.text(), "secret");
 }
 
 // ---- folder rename fan-out -------------------------------------------------------------

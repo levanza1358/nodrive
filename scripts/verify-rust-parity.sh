@@ -90,9 +90,15 @@ probe() { # probe <port> <method> <path> <body> [curl args...]
 # The parts of a body that cannot match between two processes: the instance secret, issued tokens and
 # session ids, and anything derived from the wall clock. Values are replaced before the keys are
 # sorted, so a normalised body is directly comparable.
+#
+# Two divergences are deliberate, not drift: a share token is 11 base64url characters instead of 43
+# (the link goes into a chat window) and the share response carries the ready-made `url`, which the
+# Go server never had. Both are documented in api.md.
 normalize_body() {
     sed -E \
-        -e 's/"(secret|token|id|session)":"[A-Za-z0-9_.+/-]{12,}"/"\1":"REDACTED"/g' \
+        -e 's/"(secret|id|session)":"[A-Za-z0-9_.+/-]{12,}"/"\1":"REDACTED"/g' \
+        -e 's/"token":"[A-Za-z0-9_.+/-]{8,}"/"token":"REDACTED"/g' \
+        -e 's/,"url":"\/s\/[A-Za-z0-9_-]+"//g' \
         -e 's/"(expires_at|modified_at|created_at|timestamp|installed_at|installedAt)":"[^"]*"/"\1":"TIME"/g' \
         -e 's/"version":"[0-9]+[.][0-9]+[.][0-9]+"/"version":"VERSION"/g' \
         | jq -cS . 2>/dev/null || true

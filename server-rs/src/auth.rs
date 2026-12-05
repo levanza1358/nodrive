@@ -155,6 +155,16 @@ pub fn new_share_token() -> String {
     URL_SAFE_NO_PAD.encode(b)
 }
 
+/// The token that goes in a share URL: 8 random bytes, 11 base64url characters (64 bits).
+///
+/// The link is pasted into chat windows and printed on posters, so length matters. 64 bits is well
+/// past guessing range for a link that also carries an expiry and, usually, a download cap.
+pub fn new_share_link_token() -> String {
+    let mut b = [0u8; 8];
+    rand::thread_rng().fill_bytes(&mut b);
+    URL_SAFE_NO_PAD.encode(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

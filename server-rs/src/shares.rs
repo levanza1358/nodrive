@@ -28,6 +28,7 @@ pub async fn shares(state: &AppState, req: Request<Body>) -> Response {
                 .map(|sh| {
                     json!({
                         "token": sh.token,
+                        "url": format!("/s/{}", sh.token),
                         "path": sh.path,
                         "expires_at": sh.expires_at,
                         "max_downloads": sh.max_downloads,
@@ -74,7 +75,7 @@ pub async fn shares(state: &AppState, req: Request<Body>) -> Response {
             if !live {
                 return error_json(404, "not_found", "file not found");
             }
-            let token = auth::new_share_token();
+            let token = auth::new_share_link_token();
             let mut sh = Share {
                 token: token.clone(),
                 path: path.clone(),
@@ -105,6 +106,7 @@ pub async fn shares(state: &AppState, req: Request<Body>) -> Response {
                     201,
                     &json!({
                         "token": sh.token,
+                        "url": format!("/s/{}", sh.token),
                         "path": sh.path,
                         "expires_at": sh.expires_at,
                         "max_downloads": sh.max_downloads,

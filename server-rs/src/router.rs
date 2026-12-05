@@ -58,6 +58,12 @@ async fn route(state: SharedState, req: Request<Body>, path: &str, query: Option
     if path == "/office" || path.starts_with("/office/") {
         return craft::craft_assets(&state, req, path).await;
     }
+    // The short share URL lives outside /api/ so the link a user pastes stays short, and it must be
+    // matched before the static branch, which would otherwise answer `no web UI configured`.
+    if let Some(rest) = path.strip_prefix("/s/") {
+        let rest = rest.to_string();
+        return shares::public_share(&state, req, &rest).await;
+    }
     if !path.starts_with("/api/") && !path.starts_with("/wopi/") {
         return webui::serve(&state, req, path).await;
     }

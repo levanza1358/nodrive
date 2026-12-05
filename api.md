@@ -174,9 +174,12 @@ top-level folder, sorted by bytes and capped at 20 entries; a file at the root i
 `expires_in` in seconds is also accepted. Expiration must be positive. `max_downloads: 0` means unlimited.
 
 - `DELETE /shares?token=TOKEN` — revoke a share.
-- `GET /public/share/{token}` — public download. Supply an optional password through `X-Share-Password` or the `password` query parameter.
+- `GET /s/{short-token}` — public download; the short form is what the web UI copies. Supply an optional
+  password through `X-Share-Password` or the `password` query parameter. `GET /public/share/{token}`
+  still resolves the same share, so links handed out before the short form existed keep working. The
+  token is 11 base64url characters (8 random bytes); older shares keep their 43-character token.
 
-Tokens contain 32 random bytes encoded URL-safe. Invalid, expired, exhausted, password-mismatched, deleted-file, and unknown shares all return `404`. Prefer the header for passwords because query parameters may appear in logs and browser history.
+Invalid, expired, exhausted, password-mismatched, deleted-file, and unknown shares all return `404`. Prefer the header for passwords because query parameters may appear in logs and browser history.
 
 Password-protected shares are rate limited: after ten wrong passwords a token is blocked for one minute (`429 rate_limited`). Successful downloads reset the counter.
 
