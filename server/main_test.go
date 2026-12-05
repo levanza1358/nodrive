@@ -2306,6 +2306,22 @@ func TestStaticAssetsAreRevalidated(t *testing.T) {
 	}
 }
 
+// A cached body is what makes an edit look synced while every download still returns old bytes.
+func TestFileDownloadsAreRevalidated(t *testing.T) {
+	s, _, _ := testServer(t)
+	if w := request(s, "PUT", "/api/v1/files/report.txt", strings.NewReader("v2"), map[string]string{"If-None-Match": "*"}); w.Code != 200 {
+		t.Fatalf("upload status %d: %s", w.Code, w.Body.String())
+	}
+	got := httptest.NewRecorder()
+	s.download(got, httptest.NewRequest("GET", "/api/files/download?path=report.txt", nil))
+	if cc := got.Header().Get("Cache-Control"); cc != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want no-cache", cc)
+	}
+	if got.Body.String() != "v2" {
+		t.Fatalf("body = %q, want the current bytes", got.Body.String())
+	}
+}
+
 func TestReconcileRestoresFileFromVersionBlob(t *testing.T) {
 	s, data, _ := testServer(t)
 	w := request(s, "PUT", "/api/v1/files/report.txt", strings.NewReader("payload"), map[string]string{"If-None-Match": "*"})

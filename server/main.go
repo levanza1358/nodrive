@@ -1452,6 +1452,8 @@ func (s *server) v1File(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("ETag", quote(st.Version))
+		// A browser would otherwise reuse the previous bytes from its own cache after an update.
+		w.Header().Set("Cache-Control", "no-cache")
 		if match(r.Header.Get("If-None-Match"), st.Version) {
 			w.WriteHeader(http.StatusNotModified)
 			return
@@ -2442,6 +2444,9 @@ func (s *server) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("ETag", quote(st.Version))
+	// Without this a browser applies heuristic caching and keeps showing the previous bytes while
+	// the row's timestamp already moved. The ETag still makes a repeat conditional request cheap.
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeFile(w, r, p)
 }
 func hasPrefix(files map[string]fileState, prefix string) bool {
@@ -3809,6 +3814,8 @@ func (s *server) publicShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Disposition", `attachment; filename="`+strings.ReplaceAll(filepath.Base(sh.Path), `"`, "")+`"`)
+	// A share must serve what is current, never a cached copy from before the file changed.
+	w.Header().Set("Cache-Control", "no-cache")
 	http.ServeFile(w, r, p)
 }
 
