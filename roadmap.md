@@ -56,5 +56,6 @@
 - [x] Version history retention cap (`MAX_VERSIONS_PER_FILE`, default 100).
 - [ ] macOS packaging.
 - [ ] Five-client (5 komputer) smoke harness across real machines.
+- [ ] Migrate the server from Go to Rust; specification and phases in `migration-rust.md`.
 
 NoDrive currently remains a single-user personal cloud. Multi-user accounts, collaborative editing, and mobile clients are outside the implemented scope.

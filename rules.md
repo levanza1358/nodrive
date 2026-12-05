@@ -18,12 +18,12 @@ regresi, lalu laporkan hanya verifikasi yang benar-benar dijalankan. Untuk UI, i
 - **Komentar**: Tulis komentar yang **jelas dan ringkas**. Hindari komentar yang redundan.
 - **Error Handling**: Selalu tangani error dengan **tepat** (jangan di-ignore).
 
-### **1.2. Go (Server)**
-- **Format Kode**: Gunakan `gofmt` untuk memformat kode.
-- **Naming**: Gunakan **PascalCase** untuk exported functions/variables, **camelCase** untuk yang tidak diexport.
-- **Error Handling**: Gunakan `if err != nil` untuk menangani error.
-- **Testing**: Tulis unit test untuk setiap fungsi penting.
-- **Concurrency**: Gunakan goroutines dan channels dengan **hati-hati** (hindari race condition).
+### **1.2. Rust (Server)**
+- **Format Kode**: Gunakan `cargo fmt`; `cargo clippy` tidak boleh menambah warning baru.
+- **Naming**: `snake_case` untuk fungsi/variabel/modul, `CamelCase` untuk tipe, `SCREAMING_SNAKE_CASE` untuk konstanta.
+- **Error Handling**: Pakai `Result` dan `?`; jangan `unwrap()` pada jalur request. `unwrap()` hanya boleh pada hal yang sudah terbukti secara tipe (mutex yang tidak pernah poison, header statis).
+- **Testing**: Setiap perilaku yang menyentuh kontrak HTTP punya test di `server-rs/tests/`; nama dan cakupannya mengikuti test Go yang diport.
+- **Concurrency**: Jangan menahan `std::sync::MutexGuard` melewati `await`; pakai `tokio` untuk IO dan lepas lock sebelum operasi asinkron.
 
 ### **1.3. Web UI**
 - **Stack**: Gunakan HTML, CSS, dan JavaScript statis; web tidak memiliki proses build.

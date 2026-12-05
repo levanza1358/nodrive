@@ -100,7 +100,7 @@ fi
 SRC=""
 if [ -n "${NODRIVE_SRC:-}" ]; then
 	SRC=$NODRIVE_SRC
-elif [ -f ./server/go.mod ] && [ -d ./web ]; then
+elif [ -f ./server-rs/Cargo.toml ] && [ -d ./web ]; then
 	SRC=$PWD
 elif command -v git >/dev/null 2>&1; then
 	tmp=$(mktemp -d)
@@ -108,12 +108,12 @@ elif command -v git >/dev/null 2>&1; then
 	git clone --depth 1 --branch "$REF" "$REPO" "$tmp/nodrive" || die "clone gagal; set NODRIVE_SRC ke checkout lokal"
 	SRC=$tmp/nodrive
 fi
-if [ -n "$SRC" ] && [ ! -f "$SRC/server/go.mod" ]; then
-	die "$SRC bukan checkout NoDrive (server/go.mod tidak ada)"
+if [ -n "$SRC" ] && [ ! -f "$SRC/server-rs/Cargo.toml" ]; then
+	die "$SRC bukan checkout NoDrive (server-rs/Cargo.toml tidak ada)"
 fi
-# The version the binary reports comes from server/VERSION, so the summary matches the build.
-if [ -n "$SRC" ] && [ -f "$SRC/server/VERSION" ]; then
-	VERSION=$(tr -d ' \t\r\n' < "$SRC/server/VERSION")
+# The version the binary reports is embedded from VERSION at build time.
+if [ -n "$SRC" ] && [ -f "$SRC/VERSION" ]; then
+	VERSION=$(tr -d ' \t\r\n' < "$SRC/VERSION")
 fi
 
 # ---------- siapkan direktori ----------
@@ -127,14 +127,15 @@ else
 fi
 
 # ---------- binary ----------
-if [ -n "$SRC" ] && command -v go >/dev/null 2>&1; then
+if [ -n "$SRC" ] && command -v cargo >/dev/null 2>&1; then
 	log "build server dari source"
-	(cd "$SRC/server" && CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o "$DIR/nodrive-server" .)
+	(cd "$SRC/server-rs" && cargo build --release --locked)
+	install -m 0755 "$SRC/server-rs/target/release/nodrive-server" "$DIR/nodrive-server"
 elif [ -n "${NODRIVE_BINARY_URL:-}" ]; then
 	log "unduh binary prebuilt"
 	curl -fsSL "$NODRIVE_BINARY_URL" -o "$DIR/nodrive-server" || die "unduh binary gagal"
 elif [ -n "$SRC" ]; then
-	die "Go tidak ditemukan. Install Go (https://go.dev/dl/) atau set NODRIVE_BINARY_URL"
+	die "Rust tidak ditemukan. Install Rust (https://rustup.rs/) atau set NODRIVE_BINARY_URL"
 else
 	die "tidak ada source dan tidak ada binary"
 fi

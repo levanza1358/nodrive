@@ -24,7 +24,7 @@ param(
   [switch]$Purge
 )
 $ErrorActionPreference = 'Stop'
-# The binary reports server/VERSION, so read the same file instead of keeping a second copy here.
+# The binary embeds VERSION at build time, so read the same file instead of keeping a second copy.
 $Version = ''
 $Root = Split-Path -Parent $PSScriptRoot
 if (-not $Dir) { $Dir = Join-Path $env:LOCALAPPDATA 'NoDrive' }
@@ -61,7 +61,7 @@ elseif (Get-Command git -ErrorAction SilentlyContinue) {
 }
 
 if ($src) {
-  $versionFile = Join-Path $src 'server\VERSION'
+  $versionFile = Join-Path $src 'VERSION'
   if (Test-Path $versionFile) { $Version = (Get-Content -Raw $versionFile).Trim() }
 }
 
@@ -69,19 +69,24 @@ New-Item -ItemType Directory -Force -Path $Dir, $WebDir, $DataDir, $StateDir | O
 
 if ($src) { Copy-Item (Join-Path $src 'web\*') $WebDir -Recurse -Force }
 
-$go = Get-Command go -ErrorAction SilentlyContinue
+$cargo = Get-Command cargo -ErrorAction SilentlyContinue
 if ($BinaryUrl) {
   Log "unduh binary $BinaryUrl"
   Invoke-WebRequest -Uri $BinaryUrl -OutFile $Exe -UseBasicParsing
 } elseif ($BinaryPath) {
   Copy-Item $BinaryPath $Exe -Force
-} elseif ($src -and $go) {
+} elseif ($src -and $cargo) {
   Log 'build server dari source'
-  Push-Location (Join-Path $src 'server')
-  try { & go build -trimpath -ldflags '-s -w' -o $Exe . ; if ($LASTEXITCODE -ne 0) { Die 'go build gagal' } }
-  finally { Pop-Location }
+  Push-Location (Join-Path $src 'server-rs')
+  try {
+    & cargo build --release --locked
+    if ($LASTEXITCODE -ne 0) { Die 'cargo build gagal' }
+    Copy-Item (Join-Path $src 'server-rs	arget
+elease
+odrive-server.exe') $Exe -Force
+  } finally { Pop-Location }
 } else {
-  Die 'Go tidak ditemukan dan binary belum tersedia. Install Go (https://go.dev/dl/), atau pakai -BinaryUrl / -BinaryPath.'
+  Die 'Rust tidak ditemukan dan binary belum tersedia. Install Rust (https://rustup.rs/), atau pakai -BinaryUrl / -BinaryPath.'
 }
 if (-not (Test-Path (Join-Path $WebDir 'index.html'))) {
   Die "aset web tidak ada di $WebDir; butuh checkout repo untuk web/"

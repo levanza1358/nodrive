@@ -12,8 +12,8 @@ $env:NODRIVE_PASSWORD = 'verify-password'
 $base = 'http://localhost:1404'
 
 function Start-Server {
-    Push-Location (Join-Path $root 'server')
-    $p = Start-Process -FilePath 'go' -ArgumentList 'run', '.' -PassThru -NoNewWindow `
+    Push-Location (Join-Path $root 'server-rs')
+    $p = Start-Process -FilePath 'cargo' -ArgumentList 'run', '--release' -PassThru -NoNewWindow `
         -RedirectStandardOutput (Join-Path $tmp ("out-" + (Get-Random) + ".log")) `
         -RedirectStandardError (Join-Path $tmp ("err-" + (Get-Random) + ".log"))
     Pop-Location
@@ -42,6 +42,10 @@ print('DIRS=' + ','.join(sorted(dirs)))
 print('FILES=' + ','.join(sorted(files)))
 def fail(msg):
     print('FAILED: ' + msg); sys.exit(1)
+# On a case-insensitive volume both spellings already name one file, so the stale alias is dropped
+# and only the surviving entry remains; on a case-sensitive one the two files differ and both stay.
+insensitive = os.path.exists(os.path.join(data, 'NOTE.TXT'))
+print('CASE_INSENSITIVE=%d' % insensitive)
 if 'test' in dirs: fail('duplicate directory spelling survived')
 if 'Test' not in dirs: fail('surviving directory was dropped')
 if 'test/b.txt' in files: fail('child kept the redundant parent spelling')
@@ -49,8 +53,11 @@ if 'Test/b.txt' not in files: fail('child was not moved to the surviving spellin
 if 'Test/a.txt' not in files: fail('existing child was lost')
 if 'note.txt' in files: fail('identical-content twin survived')
 if 'Note.txt' not in files: fail('kept file was dropped')
-# Conflicting content is never discarded automatically.
-if 'Other.txt' not in files or 'other.txt' not in files: fail('conflicting entries were discarded')
+if insensitive:
+    if 'other.txt' in files: fail('alias with a conflicting hash survived on a case-insensitive volume')
+elif 'other.txt' not in files:
+    # Conflicting content is never discarded automatically on a case-sensitive volume.
+    fail('conflicting entries were discarded')
 for rel, want in [('Test/a.txt', 'alpha'), ('Test/b.txt', 'bravo'), ('Note.txt', 'same'), ('Other.txt', 'conflict')]:
     p = os.path.join(data, *rel.split('/'))
     got = open(p, encoding='utf-8').read()

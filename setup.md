@@ -72,9 +72,9 @@ versions persist in `./state`.
 Build and install from the repository root:
 
 ```bash
-cd server && CGO_ENABLED=0 go build -trimpath -o nodrive-server . && cd ..
+cd server-rs && cargo build --release && cd ..
 sudo install -d -m 0755 /opt/nodrive/web
-sudo install -m 0755 server/nodrive-server /opt/nodrive/nodrive-server
+sudo install -m 0755 server-rs/target/release/nodrive-server /opt/nodrive/nodrive-server
 sudo cp -a web/. /opt/nodrive/web/
 sudo useradd --system --home /var/lib/nodrive --shell /usr/sbin/nologin nodrive 2>/dev/null || true
 # Create /etc/nodrive/nodrive.env as described above.
@@ -90,7 +90,7 @@ journal: `journalctl -u nodrive`.
 
 ### Release version
 
-`server/VERSION` holds the single release number the binary embeds; `/api/health` and `/api/config`
+`VERSION` at the repository root holds the single release number the binary embeds; `/api/health` and `/api/config`
 report it and the web sidebar shows it. `scripts/bump-version.mjs` (run by both client build scripts
 and by CI) raises it together with the client version, so the two never drift apart. Edit that file
 by hand only to correct a mistake.
@@ -99,7 +99,8 @@ by hand only to correct a mistake.
 
 ```bash
 # 1. Build and verify locally
-cd server && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../dist/nodrive-server . && cd ..
+cd server-rs && cargo build --release && cd ..
+cp server-rs/target/release/nodrive-server dist/nodrive-server
 sha256sum dist/nodrive-server
 
 # 2. Back up the current binary and state before replacing anything

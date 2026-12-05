@@ -1,8 +1,7 @@
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-Write-Host "[1/4] Go tests"
-Push-Location (Join-Path $root "server")
-try { & go test ./... } finally { Pop-Location }
+Write-Host "[1/4] Rust server tests"
+& cargo test --manifest-path (Join-Path $root "server-rs\Cargo.toml")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 Write-Host "[2/4] Web syntax"
 & node --check (Join-Path $root "web\app.js")

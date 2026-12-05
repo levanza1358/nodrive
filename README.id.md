@@ -1,6 +1,6 @@
 # NoDrive
 
-Personal cloud storage single-user: server Go tanpa dependency eksternal, web file manager, dan
+Personal cloud storage single-user: server Rust, web file manager, dan
 desktop client (Tauri) dengan two-way mirror sync.
 
 - [Tampilan](#tampilan)
@@ -36,7 +36,7 @@ Desktop client (Tauri):
 
 ## Cara Kerja
 
-- Server Go melayani API, web UI statis, dan menyimpan file di `DATA_DIR`.
+- Server Rust melayani API, web UI statis, dan menyimpan file di `DATA_DIR`.
 - Metadata, tombstone, share, dan riwayat versi disimpan terpisah di `STATE_DIR`.
 - Desktop client memantau folder lokal dan melakukan sync dua arah (lihat [`sync.md`](sync.md)).
 - Default listen `localhost:1325`. Untuk akses dari luar, taruh di belakang Nginx HTTPS
@@ -45,7 +45,7 @@ Desktop client (Tauri):
 ## Instalasi cepat
 
 Script installer menangani binary, aset web, password, service (systemd/launchd), dan verifikasi
-`/api/config`. Butuh: salah satu dari Go 1.22+ **atau** binary prebuilt, dan `curl`.
+`/api/config`. Butuh: salah satu dari Rust 1.83+ **atau** binary prebuilt, dan `curl`.
 
 ### Linux (systemd)
 
@@ -57,7 +57,7 @@ sudo ./scripts/install.sh
 
 Selesai. Server berjalan di `http://127.0.0.1:1325`, unit `nodrive` aktif dan auto-start.
 
-Tanpa Go di server, pakai binary rilis (aset web tetap dari checkout):
+Tanpa Rust di server, pakai binary rilis (aset web tetap dari checkout):
 
 ```sh
 sudo NODRIVE_BINARY_URL=https://git.miraya.my.id/kmzway000/nodrive/releases/download/v0.1.0/nodrive-server-linux-amd64 \
@@ -77,7 +77,7 @@ Opsi lengkap: `./scripts/install.sh --help`
 | `--purge` | Dengan `--uninstall`: hapus juga `data` dan `state` |
 
 Env yang dibaca script: `NODRIVE_REPO`, `NODRIVE_REF` (default `master`), `NODRIVE_SRC`
-(pakai checkout lokal), `NODRIVE_BINARY_URL` (binary prebuilt bila Go tidak ada).
+(pakai checkout lokal), `NODRIVE_BINARY_URL` (binary prebuilt bila Rust tidak ada).
 
 Uninstall:
 
@@ -131,21 +131,22 @@ Compose hanya membuka `127.0.0.1:1325`; publikasikan lewat Nginx HTTPS.
 ### Linux tanpa script
 
 ```sh
-cd server
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o nodrive-server .
+cd server-rs
+cargo build --release
+cd ..
 
 sudo useradd --system --home /var/lib/nodrive --shell /usr/sbin/nologin nodrive
 sudo install -d -o nodrive -g nodrive -m 0700 /var/lib/nodrive/{data,state}
 sudo install -d /opt/nodrive/web
-sudo install -m 0755 nodrive-server /opt/nodrive/nodrive-server
-sudo cp -a ../web/. /opt/nodrive/web/
+sudo install -m 0755 server-rs/target/release/nodrive-server /opt/nodrive/nodrive-server
+sudo cp -a web/. /opt/nodrive/web/
 
 # password: file root-owned 0600
 sudo install -d -m 0750 /etc/nodrive
 sudo sh -c 'umask 077; printf "NODRIVE_PASSWORD=%s\n" "$(openssl rand -base64 24)" > /etc/nodrive/nodrive.env'
 sudo chown root:nodrive /etc/nodrive/nodrive.env
 
-sudo cp ../deploy/nodrive.service /etc/systemd/system/nodrive.service
+sudo cp deploy/nodrive.service /etc/systemd/system/nodrive.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now nodrive
 curl --fail http://127.0.0.1:1325/api/config
@@ -242,11 +243,11 @@ setel `NODRIVE_SIGN_CERT_SHA1` lalu jalankan `npm run sign:windows` di `desktop-
 
 ## Build dari source
 
-Server (Go 1.22+):
+Server (Rust 1.83+):
 
 ```sh
 cd server
-go build ./... && go vet ./... && go test ./...
+cargo test --manifest-path server-rs/Cargo.toml
 ```
 
 Lokal dengan password dari `.env`:
@@ -275,7 +276,7 @@ membangun binary server Linux `amd64`/`arm64` untuk `NODRIVE_BINARY_URL`.
 
 | Gejala | Sebab / solusi |
 | --- | --- |
-| Endpoint baru balas `404` | Binary Go lama; restart service setelah upgrade |
+| Endpoint baru balas `404` | Binary server lama; restart service setelah upgrade |
 | `address already in use` | Port terpakai: `ss -ltnp \| grep 1325` (Linux), `Get-NetTCPConnection -LocalPort 1325` (Windows) |
 | Web UI kosong / 404 di `/` | `WEB_DIR` salah atau `index.html` tidak ada |
 | Upload besar gagal setelah proxy | `client_max_body_size 0` + `proxy_request_buffering off` di Nginx |
@@ -286,7 +287,7 @@ membangun binary server Linux `amd64`/`arm64` untuk `NODRIVE_BINARY_URL`.
 
 ## Komponen dan dokumen
 
-- `server/` — API dan storage Go tanpa dependency eksternal.
+- `server-rs/` — API dan storage Rust (axum + tokio).
 - `web/` — web UI statis tanpa proses build.
 - `desktop-tauri/` — desktop client, Tauri 2 + Rust + TypeScript.
 - Editing spreadsheet: file `.xlsx` dibuka di editor [GridCraft](https://github.com/storytold/gridcraft)

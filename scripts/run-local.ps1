@@ -15,5 +15,5 @@ if (-not $env:NODRIVE_PASSWORD -and -not (Test-Path (Join-Path $env:STATE_DIR "p
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($ptr) }
 }
 Write-Host "NoDrive: http://localhost:1325"
-Set-Location (Join-Path $root "server")
-& go run .
+Set-Location (Join-Path $root "server-rs")
+& cargo run --release

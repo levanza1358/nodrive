@@ -10,8 +10,8 @@ $env:STATE_DIR = $state
 $env:LISTEN_ADDR = 'localhost:1403'
 $env:NODRIVE_PASSWORD = 'verify-password'
 
-Push-Location (Join-Path $root 'server')
-$proc = Start-Process -FilePath 'go' -ArgumentList 'run', '.' -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmp 'out.log') -RedirectStandardError (Join-Path $tmp 'err.log')
+Push-Location (Join-Path $root 'server-rs')
+$proc = Start-Process -FilePath 'cargo' -ArgumentList 'run', '--release' -PassThru -NoNewWindow -RedirectStandardOutput (Join-Path $tmp 'out.log') -RedirectStandardError (Join-Path $tmp 'err.log')
 Pop-Location
 
 function Cleanup {

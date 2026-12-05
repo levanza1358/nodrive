@@ -1,9 +1,12 @@
-FROM golang:1.22-alpine AS build
-WORKDIR /src/server
-COPY server/go.mod ./
-COPY server/*.go ./
-COPY server/VERSION ./
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /nodrive-server .
+FROM rust:1.83-alpine AS build
+WORKDIR /src/server-rs
+# One VERSION file at the repository root; `include_str!("../../VERSION")` reads it at compile time.
+COPY VERSION /src/VERSION
+COPY server-rs/Cargo.toml server-rs/Cargo.lock ./
+COPY server-rs/src ./src
+RUN apk add --no-cache musl-dev \
+    && cargo build --release --locked \
+    && cp target/release/nodrive-server /nodrive-server
 
 FROM alpine:3.20
 RUN addgroup -S nodrive && adduser -S -G nodrive nodrive \

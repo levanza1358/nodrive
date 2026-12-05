@@ -4,7 +4,8 @@
 # client: whichever side wrote last wins, so a remote change replaces local bytes only when the
 # local copy is not newer.
 set -eu
-# Build the server first: (cd server && go build -o /tmp/nodrive-server .)
+# Build the server first: (cd server-rs && cargo build --release), then
+#   SERVER_BIN=server-rs/target/release/nodrive-server sh scripts/verify-two-way-sync.sh
 SERVER_BIN=${SERVER_BIN:-/tmp/nodrive-server}
 [ -x "$SERVER_BIN" ] || { echo "SERVER_BIN missing or not executable: $SERVER_BIN"; exit 1; }
 PORT=13977
@@ -57,7 +58,8 @@ client_pull() {
     # empty hash, so consecutive tab separators collapse and shift every later field.
     US=$(printf '')
     jq -r --arg sep "$US" '.changes[] | [.change_id,.path,.action,.version,(.is_directory // false),(.hash // ""),(.timestamp // "")] | join($sep)' \
-        "$WORK/changes.json" | tr -d "" >"$WORK/list"
+        "$WORK/changes.json" | tr -d "
+" >"$WORK/list"
     while IFS="$US" read -r id path action version isdir hash stamp; do
         skip=no
         case "$action" in

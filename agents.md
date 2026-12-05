@@ -14,6 +14,7 @@ Dokumentasi ini menjelaskan peran dan tanggung jawab setiap agent/subagent dalam
 | `sync.md` | Detail protokol sync v1 | Saat mengubah `sync.rs` |
 | `security.md` | Model ancaman dan hardening | Saat menyentuh auth, share, deploy |
 | `parity.md` | Target paritas Google Drive: tabel status, urutan kerja, non-goal | Saat memilih fitur berikutnya |
+| `migration-rust.md` | Spesifikasi migrasi total server Go → Rust: crate, layout, kontrak, fase, definisi selesai | Sebelum menyentuh `server-rs/` |
 | `testing.md` | Strategi dan perintah test | Sebelum melapor selesai |
 | `setup.md`, `deploy/` | Instalasi lokal dan deployment VPS | Saat menyiapkan environment |
 | `.agents/skills/` | Skill yang bisa dipanggil agent | Lihat bagian **Skill** |
@@ -178,16 +179,18 @@ PowerShell (Windows) dan POSIX (Linux); pilih sesuai host.
 
 | Bagian yang diubah | Windows | Linux |
 |---|---|---|
-| `server/**` (Go) | `go build ./...`, `go vet ./...`, `go test ./...`, restart server | sama |
+| `server-rs/**` (Rust) | `cargo build`, `cargo test`, restart server | sama |
 | `web/**` (HTML/CSS/JS) | `node --check web/app.js` (cukup reload browser) | sama |
 | `desktop-tauri/src-tauri/**` (Rust) | `cargo build`, `cargo test`, `scripts/build-client.ps1` | `cargo build`, `cargo test`, `scripts/build-client-linux.sh` |
 | `desktop-tauri/src/**` (TypeScript) | `npx tsc --noEmit`, `npm run build`, `scripts/build-client.ps1` | sama, lalu `scripts/build-client-linux.sh` |
 | UI apa pun | jalankan skill `anti-slop-ui-design` + gerbangnya | sama |
 
 Terakhir, selalu jalankan verifikasi menyeluruh: `scripts/test-local.ps1` di Windows, atau
-`scripts/verify-two-way-sync.sh` (butuh `SERVER_BIN`) untuk putaran sync dua arah di Linux. Kalau
-toolchain host tidak lengkap, jalankan pemeriksaan yang sama lewat container seperti di
-`testing.md` — jangan mengklaim lulus tanpa menjalankannya.
+`scripts/verify-two-way-sync.sh` (butuh `SERVER_BIN`) untuk putaran sync dua arah di Linux.
+Untuk bukti paritas protokol, `scripts/verify-rust-parity.sh` membandingkan balasan biner Rust
+dengan biner Go terakhir dan mencetak `PARITY_OK`. Kalau toolchain host tidak lengkap, jalankan
+pemeriksaan yang sama lewat container seperti di `testing.md` — jangan mengklaim lulus tanpa
+menjalankannya.
 
 ### Restart server (dipegang agent)
 
@@ -201,7 +204,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run-local.ps1
 ```sh
 # Linux
 fuser -k 1325/tcp 2>/dev/null
-(cd server && go run . ) &
+(cd server-rs && cargo run --release) &
 ```
 
 Setelah restart, agent memverifikasi endpoint sebelum melapor:

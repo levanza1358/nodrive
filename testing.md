@@ -5,14 +5,15 @@
 From the repository root:
 
 ```powershell
-Set-Location server
-go test ./...
-go vet ./...
-Set-Location ..
+cargo test --manifest-path server-rs\Cargo.toml
 node --check web\app.js
 cargo test --manifest-path desktop-tauri\src-tauri\Cargo.toml
 npm run build --prefix desktop-tauri
 ```
+
+The 105 server tests that used to live in `server/*_test.go` were ported one-for-one into
+`server-rs/tests/` with the same names and coverage, and `scripts/verify-rust-parity.sh` compares the
+Rust replies against the last Go binary and prints `PARITY_OK`.
 
 Build the Windows release and installers with:
 
@@ -25,14 +26,14 @@ On a machine without the MSVC toolchain, run the **Windows client** workflow
 portable exe plus NSIS and MSI installers and uploads them as the
 `NoDrive-windows` artifact.
 
-Rust tests cover URL/HTTPS validation, safe paths, endpoint encoding, hashing, old-settings compatibility, selective-sync filtering, global limiting, partial downloads, directory manifests, setting validation, activity deduplication and capping, transfer progress percentages, server-side delete detection, case-preserving delete paths, factory defaults, new-binding detection, the empty-folder requirement, and the incremental-apply safety rules: a locally edited file survives a remote upload or delete as a conflict copy, an unedited file is replaced, an untracked local file is never overwritten, and each change carries the `change_id` used to advance the cursor; an upload echoed back as a remote change is adopted without re-downloading identical bytes. The conflict actions are covered by `conflict_choice_keeps_or_discards_only_the_preserved_copy` (keep-mine replaces the file and keep-server removes only the preserved copy, while traversal paths and unknown actions are rejected), and the watcher by `ignores_temp_files_and_filtered_paths` (`.nodrive-*`, `*.nodrive-part`, and excluded paths never trigger a cycle) plus `debounces_until_the_burst_is_quiet` (a save burst triggers one wake-up after 1.5 s of quiet). Go tests cover authentication, v1 conditional mutations, persistence, directory tombstones, resumable uploads, unlimited and capped upload sizes, atomic batch rollback, recycle/restore (including a recycled entry reporting the archived size), versions, search including folders, stats, protected share links (header or `?password=`), startup case-duplicate collapsing on case-sensitive and case-insensitive volumes, and password bootstrap from `NODRIVE_PASSWORD`. Startup also verifies trash auto-purge: entries older than 30 days are purged permanently while legacy entries without a timestamp are kept. Added with the reliability work: `TestChangesReportTruncatedFeed` and `TestEmptyChangeLogWithCursorIsTruncated` (a cursor older than the retained window reports `truncated` with `oldest_change_id`, one inside it does not, and an up-to-date cursor reports nothing), `TestCursorAheadOfServerIsTruncated` (a cursor beyond the server's current id, the restored-from-older-backup case, also forces a rebuild), `TestVersionHistoryIsCapped` (history stops at the cap and dropped blobs are removed from disk), `TestVersionHistoryCanBeUnlimited` (`MAX_VERSIONS_PER_FILE=0`), and `TestIndexReferencesHashedAssets` plus `TestStaticAssetsAreRevalidated` (served `index.html` points at `?v=` hashed asset URLs and static responses send `no-cache`). Rust adds `changes_response_reports_truncation_with_legacy_default`, `checkpoint_survives_state_round_trip`, `machine_names_are_filename_safe`, `history_survives_a_restart`, and `history_is_written_atomically`.
+Rust tests cover URL/HTTPS validation, safe paths, endpoint encoding, hashing, old-settings compatibility, selective-sync filtering, global limiting, partial downloads, directory manifests, setting validation, activity deduplication and capping, transfer progress percentages, server-side delete detection, case-preserving delete paths, factory defaults, new-binding detection, the empty-folder requirement, and the incremental-apply safety rules: a locally edited file survives a remote upload or delete as a conflict copy, an unedited file is replaced, an untracked local file is never overwritten, and each change carries the `change_id` used to advance the cursor; an upload echoed back as a remote change is adopted without re-downloading identical bytes. The conflict actions are covered by `conflict_choice_keeps_or_discards_only_the_preserved_copy` (keep-mine replaces the file and keep-server removes only the preserved copy, while traversal paths and unknown actions are rejected), and the watcher by `ignores_temp_files_and_filtered_paths` (`.nodrive-*`, `*.nodrive-part`, and excluded paths never trigger a cycle) plus `debounces_until_the_burst_is_quiet` (a save burst triggers one wake-up after 1.5 s of quiet). The ported server tests cover authentication, v1 conditional mutations, persistence, directory tombstones, resumable uploads, unlimited and capped upload sizes, atomic batch rollback, recycle/restore (including a recycled entry reporting the archived size), versions, search including folders, stats, protected share links (header or `?password=`), startup case-duplicate collapsing on case-sensitive and case-insensitive volumes, and password bootstrap from `NODRIVE_PASSWORD`. Startup also verifies trash auto-purge: entries older than 30 days are purged permanently while legacy entries without a timestamp are kept. Added with the reliability work: `TestChangesReportTruncatedFeed` and `TestEmptyChangeLogWithCursorIsTruncated` (a cursor older than the retained window reports `truncated` with `oldest_change_id`, one inside it does not, and an up-to-date cursor reports nothing), `TestCursorAheadOfServerIsTruncated` (a cursor beyond the server's current id, the restored-from-older-backup case, also forces a rebuild), `TestVersionHistoryIsCapped` (history stops at the cap and dropped blobs are removed from disk), `TestVersionHistoryCanBeUnlimited` (`MAX_VERSIONS_PER_FILE=0`), and `TestIndexReferencesHashedAssets` plus `TestStaticAssetsAreRevalidated` (served `index.html` points at `?v=` hashed asset URLs and static responses send `no-cache`). Rust adds `changes_response_reports_truncation_with_legacy_default`, `checkpoint_survives_state_round_trip`, `machine_names_are_filename_safe`, `history_survives_a_restart`, and `history_is_written_atomically`.
 
-When `go`/`cargo`/`node` are not installed on the host, the checks can run in containers against
+When `cargo`/`node` are not installed on the host, the checks can run in containers against
 a bind-mounted checkout, for example:
 
 ```bash
-podman run --rm -v "$PWD":/src:Z -w /src/server docker.io/library/golang:1.24-alpine \
-    sh -c 'go vet ./... && go test ./...'
+podman run --rm -v "$PWD":/src:Z -w /src/server-rs -e CARGO_TARGET_DIR=/tmp/nt \
+    localhost/nodrive-verify:latest cargo test
 # CARGO_TARGET_DIR keeps build output out of the bind mount; a repo-local target/ built by a
 # different toolchain makes tauri-build fail to find its generated permission files.
 podman run --rm -v "$PWD":/src:Z -w /src/desktop-tauri/src-tauri \
@@ -54,7 +55,7 @@ HTTP, and clean up after themselves:
 ```
 
 On Linux/macOS, `scripts/verify-two-way-sync.sh` needs a server binary
-(`(cd server && go build -o /tmp/nodrive-server .)`) and asserts a full two-way round trip between
+(`SERVER_BIN=server-rs/target/release/nodrive-server`) and asserts a full two-way round trip between
 two mirror clients: create/edit/delete propagation, idempotent cursor replay, stale-precondition
 `412`, a local edit that survives a remote delete, and simultaneous edits keeping both contents.
 
@@ -118,4 +119,5 @@ not installed in the test environment.
 - Uploads and downloads resume, but content-level delta sync is not implemented.
 - Bandwidth is shared across transfer traffic in a sync cycle.
 - Recycle bin and version history do not replace an encrypted off-host backup.
-- `go test -race` requires a Go environment with CGO enabled.
+- The server suite is `cargo test --manifest-path server-rs/Cargo.toml`; `scripts/verify-rust-parity.sh`
+  needs the last Go binary to compare against.

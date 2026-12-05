@@ -7,11 +7,8 @@ state/
 # Rust / Tauri
 desktop-tauri/src-tauri/target/
 desktop-tauri/node_modules/
+server-rs/target/
 .build-cache/
-
-# Go
-server/nodrive.exe
-server/*.test
 
 # Node
 web/node_modules/

@@ -1,6 +1,6 @@
 # NoDrive
 
-Personal single-user cloud storage: a dependency-free Go server, a web file manager, and a Tauri
+Personal single-user cloud storage: a Rust server, a web file manager, and a Tauri
 desktop client with two-way mirror sync.
 
 <sub>Bahasa Indonesia: [README.id.md](README.id.md)</sub>
@@ -38,7 +38,7 @@ Desktop client (Tauri):
 
 ## How it works
 
-- The Go server serves the API and the static web UI, and stores files under `DATA_DIR`.
+- The Rust server serves the API and the static web UI, and stores files under `DATA_DIR`.
 - Metadata, tombstones, shares, and version history live separately in `STATE_DIR`.
 - The desktop client watches a local folder and syncs both ways (see [`sync.md`](sync.md)).
 - Default listen address is `localhost:1325`. For external access put it behind Nginx HTTPS
@@ -47,7 +47,7 @@ Desktop client (Tauri):
 ## Quick install
 
 The installer handles the binary, web assets, password, service (systemd/launchd), and verifies
-`/api/config`. Requirements: either Go 1.22+ **or** a prebuilt binary, plus `curl`.
+`/api/config`. Requirements: either Rust 1.83+ **or** a prebuilt binary, plus `curl`.
 
 ### Linux (systemd)
 
@@ -59,7 +59,7 @@ sudo ./scripts/install.sh
 
 Done. The server runs at `http://127.0.0.1:1325`, unit `nodrive` is enabled and starts on boot.
 
-No Go on the server? Use the release binary (web assets still come from the checkout):
+No Rust on the server? Use the release binary (web assets still come from the checkout):
 
 ```sh
 sudo NODRIVE_BINARY_URL=https://git.miraya.my.id/kmzway000/nodrive/releases/download/v0.1.0/nodrive-server-linux-amd64 \
@@ -79,7 +79,7 @@ Full options: `./scripts/install.sh --help`
 | `--purge` | With `--uninstall`: also delete `data` and `state` |
 
 Environment variables read by the script: `NODRIVE_REPO`, `NODRIVE_REF` (default `master`),
-`NODRIVE_SRC` (use a local checkout), `NODRIVE_BINARY_URL` (prebuilt binary when Go is absent).
+`NODRIVE_SRC` (use a local checkout), `NODRIVE_BINARY_URL` (prebuilt binary when Rust is absent).
 
 Uninstall:
 
@@ -133,21 +133,22 @@ Compose only publishes `127.0.0.1:1325`; expose it through Nginx HTTPS.
 ### Linux without the script
 
 ```sh
-cd server
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o nodrive-server .
+cd server-rs
+cargo build --release
+cd ..
 
 sudo useradd --system --home /var/lib/nodrive --shell /usr/sbin/nologin nodrive
 sudo install -d -o nodrive -g nodrive -m 0700 /var/lib/nodrive/{data,state}
 sudo install -d /opt/nodrive/web
-sudo install -m 0755 nodrive-server /opt/nodrive/nodrive-server
-sudo cp -a ../web/. /opt/nodrive/web/
+sudo install -m 0755 server-rs/target/release/nodrive-server /opt/nodrive/nodrive-server
+sudo cp -a web/. /opt/nodrive/web/
 
 # password: root-owned file, mode 0600
 sudo install -d -m 0750 /etc/nodrive
 sudo sh -c 'umask 077; printf "NODRIVE_PASSWORD=%s\n" "$(openssl rand -base64 24)" > /etc/nodrive/nodrive.env'
 sudo chown root:nodrive /etc/nodrive/nodrive.env
 
-sudo cp ../deploy/nodrive.service /etc/systemd/system/nodrive.service
+sudo cp deploy/nodrive.service /etc/systemd/system/nodrive.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now nodrive
 curl --fail http://127.0.0.1:1325/api/config
@@ -249,11 +250,11 @@ CI-built installers are unsigned, so SmartScreen may warn. To sign them, set
 
 ## Build from source
 
-Server (Go 1.22+):
+Server (Rust 1.83+):
 
 ```sh
 cd server
-go build ./... && go vet ./... && go test ./...
+cargo test --manifest-path server-rs/Cargo.toml
 ```
 
 Local run with the password from `.env`:
@@ -282,7 +283,7 @@ Linux server binaries for `amd64`/`arm64` used by `NODRIVE_BINARY_URL`.
 
 | Symptom | Cause / fix |
 | --- | --- |
-| New endpoint returns `404` | Stale Go binary; restart the service after upgrading |
+| New endpoint returns `404` | Stale server binary; restart the service after upgrading |
 | `address already in use` | Port taken: `ss -ltnp \| grep 1325` (Linux), `Get-NetTCPConnection -LocalPort 1325` (Windows) |
 | Empty web UI / `404` at `/` | Wrong `WEB_DIR` or missing `index.html` |
 | Large upload fails behind a proxy | `client_max_body_size 0` + `proxy_request_buffering off` in Nginx |
@@ -293,7 +294,7 @@ Linux server binaries for `amd64`/`arm64` used by `NODRIVE_BINARY_URL`.
 
 ## Components and docs
 
-- `server/` — Go API and storage, no external dependencies.
+- `server-rs/` — Rust API and storage (axum + tokio).
 - `web/` — static web UI, no build step.
 - `desktop-tauri/` — desktop client, Tauri 2 + Rust + TypeScript.
 - Spreadsheet editing: `.xlsx` files open in the bundled [GridCraft](https://github.com/storytold/gridcraft)

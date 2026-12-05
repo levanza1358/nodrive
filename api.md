@@ -6,7 +6,7 @@ Base URL: `/api`. Unless marked public, endpoints require `Authorization: Bearer
 
 - `POST /login` — body `{"password":"..."}`; returns `{"token":"...","expires_in":86400}`.
 - `POST /password` — authenticated; body `{"current_password":"...","new_password":"..."}`; persists the new login password.
-- `GET /health` — public health check: `{"status":"ok","version":"X.Y.Z"}`, the release the binary was built from (`server/VERSION`).
+- `GET /health` — public health check: `{"status":"ok","version":"X.Y.Z"}`, the release the binary was built from (`VERSION` at the repository root).
 - `GET /config` — public client configuration and capability flags, including `version`; the web sidebar shows it. `capabilities.spreadsheet_editor` is true only when a GridCraft copy is installed (`WEB_DIR/office/gridcraft/index.html` or `STATE_DIR/office/gridcraft/index.html`); the web client offers "Edit in GridCraft" for `.xlsx` files only then. `word_processor_editor` and `presentation_editor` work the same way for WordCraft and DeckCraft.
 - `GET /security` — authenticated; returns `{"login_rate_limit":5,"default_login_rate_limit":5}`.
 - `POST /security` — authenticated; body `{"login_rate_limit":0}`; `0` disables the login block. The value persists in `state.json` and clears current counters.

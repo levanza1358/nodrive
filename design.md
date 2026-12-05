@@ -2,8 +2,8 @@
 
 ## Components
 
-- `server/`: CGO-free Go standard-library HTTP server.
-- `web/`: static HTML, CSS, and JavaScript served by the Go process.
+- `server-rs/`: Rust HTTP server (axum + tokio), no C dependencies beyond what the toolchain ships.
+- `web/`: static HTML, CSS, and JavaScript served by the Rust process.
 - `desktop-tauri/`: primary Windows client using Tauri 2, Rust, and vanilla TypeScript.
 
 ## Storage model
@@ -23,7 +23,7 @@ File content is stored by logical path, not content-addressed. Metadata is JSON,
 
 ## Static web serving
 
-The Go process serves `web/` directly. `index.html` is rewritten per request so
+The server process serves `web/` directly. `index.html` is rewritten per request so
 `/app.js` and `/styles.css` carry a `?v=<sha256[:12]>` of their own content, and
 static responses send `Cache-Control: no-cache`. This keeps a browser or CDN
 from pairing a new page with an old script after an upgrade.
@@ -55,7 +55,7 @@ PUT, so the precondition, archiving, and version semantics are unchanged.
 Current bytes are archived before overwrite, delete, and rename. Recycle restore and version restore create new current versions. Shares reference live paths and can expire, require a password, enforce a download count, or be revoked.
 
 Optional Office editing routes `.docx`, `.xlsx`, and similar files through Collabora
-Online over WOPI (`server/office.go`). It needs two HTTPS origins, is single-user,
+Online over WOPI (`server-rs/src/office.rs`). It needs two HTTPS origins, is single-user,
 and saves through the same versioned mutation path. It is off unless
 `COLLABORA_URL` and `NODRIVE_PUBLIC_URL` are set.
 

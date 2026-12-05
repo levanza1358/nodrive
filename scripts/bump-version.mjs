@@ -83,5 +83,5 @@ console.log(`Client version ${current} -> ${next}`);
 
 // The server reports the same release number, so a change that ships without a new client build
 // still moves /api/health and the version stamp in the UI forward.
-writeFileSync(join(root, "server/VERSION"), `${next}\n`);
+writeFileSync(join(root, "VERSION"), `${next}\n`);
 console.log(`Server version -> ${next}`);
