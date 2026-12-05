@@ -31,7 +31,7 @@ Env:
   NODRIVE_REPO       URL git (default https://git.miraya.my.id/kmzway000/nodrive.git)
   NODRIVE_REF        Branch/tag (default master)
   NODRIVE_SRC        Pakai checkout lokal ini, jangan clone
-  NODRIVE_BINARY_URL URL binary prebuilt bila Go tidak tersedia
+  NODRIVE_BINARY_URL URL binary prebuilt bila Rust tidak tersedia
 EOF
 }
 

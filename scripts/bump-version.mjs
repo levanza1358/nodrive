@@ -11,6 +11,7 @@ const files = [
   "desktop-tauri/src-tauri/tauri.conf.json",
   "desktop-tauri/package.json",
   "desktop-tauri/src-tauri/Cargo.toml",
+  "server-rs/Cargo.toml",
 ].map((p) => join(root, p));
 
 const source = readFileSync(files[0], "utf8");
@@ -77,6 +78,13 @@ if (cargoPattern.test(cargoText)) {
 } else {
   // No lockfile entry yet: the next cargo build writes it.
   console.warn("Cargo.lock has no nodrive entry; it will be regenerated on build.");
+}
+
+const serverLock = join(root, "server-rs/Cargo.lock");
+const serverText = readFileSync(serverLock, "utf8");
+const serverPattern = /(name = "nodrive-server"\r?\nversion = )"[^"]*"/;
+if (serverPattern.test(serverText)) {
+  writeFileSync(serverLock, serverText.replace(serverPattern, `$1"${next}"`));
 }
 
 console.log(`Client version ${current} -> ${next}`);
