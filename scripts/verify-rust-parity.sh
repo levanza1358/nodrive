@@ -91,7 +91,11 @@ probe() { # probe <port> <method> <path> <body> [curl args...]
 # session ids, and anything derived from the wall clock. Values are replaced before the keys are
 # sorted, so a normalised body is directly comparable.
 normalize_body() {
-    sed -E         -e 's/"(secret|token|id|session)":"[A-Za-z0-9_.+/-]{12,}"/"":"REDACTED"/g'         -e 's/"(expires_at|modified_at|created_at|timestamp|installed_at|installedAt)":"[^"]*"/"":"TIME"/g'         | jq -cS . 2>/dev/null || true
+    sed -E \
+        -e 's/"(secret|token|id|session)":"[A-Za-z0-9_.+/-]{12,}"/"\1":"REDACTED"/g' \
+        -e 's/"(expires_at|modified_at|created_at|timestamp|installed_at|installedAt)":"[^"]*"/"\1":"TIME"/g' \
+        -e 's/"version":"[0-9]+[.][0-9]+[.][0-9]+"/"version":"VERSION"/g' \
+        | jq -cS . 2>/dev/null || true
 }
 
 CASES=0

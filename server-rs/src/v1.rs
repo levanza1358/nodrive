@@ -801,9 +801,9 @@ fn delete_tree_locked(
         };
         for entry in read.flatten() {
             let p = entry.path();
-            let rel = match p.strip_prefix(&state.root) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
+            let rel = match crate::paths::rel_of(&state.root, &state.root_real, &p) {
+                Some(r) => r,
+                None => continue,
             };
             let Ok(file_type) = entry.file_type() else {
                 continue;

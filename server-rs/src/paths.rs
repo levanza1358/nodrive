@@ -126,6 +126,22 @@ pub fn parent_dir(path: &str) -> &str {
     }
 }
 
+/// Slash-separated path of `path` relative to `root`, the form state stores.
+///
+/// `safe_path` hands back a canonicalised path (`\\?\C:\…` on Windows) while the app holds the root
+/// as given, so a plain `strip_prefix` silently fails and callers skip every entry. Both forms are
+/// tried, and the canonical root covers a data dir reached through a symlink or a short name.
+pub fn rel_of(root: &Path, root_real: &Path, path: &Path) -> Option<String> {
+    for base in [root, root_real] {
+        if let Ok(rel) = path.strip_prefix(base) {
+            return Some(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    // Canonicalise the path itself: Windows short names and mixed case defeat a lexical compare.
+    let real = std::fs::canonicalize(path).ok()?;
+    let rel = real.strip_prefix(root_real).ok()?;
+    Some(rel.to_string_lossy().replace('\\', "/"))
+}
 /// The last segment of a path.
 pub fn path_name(path: &str) -> &str {
     match path.rfind('/') {

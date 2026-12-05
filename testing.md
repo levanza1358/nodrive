@@ -11,7 +11,7 @@ cargo test --manifest-path desktop-tauri\src-tauri\Cargo.toml
 npm run build --prefix desktop-tauri
 ```
 
-The 105 server tests that used to live in `server/*_test.go` were ported one-for-one into
+The 105 server tests that used to live in the Go tree were ported one-for-one into
 `server-rs/tests/` with the same names and coverage, and `scripts/verify-rust-parity.sh` compares the
 Rust replies against the last Go binary and prints `PARITY_OK`.
 

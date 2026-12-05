@@ -81,9 +81,9 @@ pub async fn list(state: &AppState, req: Request<Body>) -> Response {
             if name.to_lowercase().starts_with(".nodrive") || name.starts_with(".upload-") {
                 continue;
             }
-            let rel = match entry.path().strip_prefix(&state.root) {
-                Ok(r) => r.to_string_lossy().replace('\\', "/"),
-                Err(_) => continue,
+            let rel = match crate::paths::rel_of(&state.root, &state.root_real, &entry.path()) {
+                Some(r) => r,
+                None => continue,
             };
             let st = {
                 let meta = state.meta.lock().unwrap();

@@ -283,10 +283,9 @@ impl AppState {
                     stack.push(path);
                     continue;
                 }
-                let Ok(rel) = path.strip_prefix(&self.root) else {
+                let Some(rel) = crate::paths::rel_of(&self.root, &self.root_real, &path) else {
                     continue;
                 };
-                let rel = rel.to_string_lossy().replace('\\', "/");
                 if rel.starts_with(".nodrive-") {
                     continue;
                 }

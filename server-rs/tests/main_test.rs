@@ -2519,3 +2519,38 @@ async fn percent_encoded_path_reaches_the_same_file() {
         "the encoded path did not reach the file's precondition check"
     );
 }
+
+/// A folder that exists only on disk has no state row. The listing must still show it, and a file
+/// only on disk inside it too. `safe_path` returns a canonical Windows path (`\?\C:\…`) while the
+/// app holds the root as given, so `strip_prefix` against the given root matches nothing and every
+/// disk entry is silently skipped; this guards that.
+#[tokio::test]
+async fn listing_includes_folders_the_disk_has_but_state_does_not() {
+    let t = test_server();
+    std::fs::create_dir_all(t.data.join("diskonly")).unwrap();
+    std::fs::write(t.data.join("diskonly").join("inner.txt"), "x").unwrap();
+
+    let root = t.send("GET", "/api/files/list", "").await.json();
+    let names: Vec<String> = root["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "diskonly"),
+        "root listing skipped a folder on disk: {names:?}"
+    );
+
+    let inner = t.send("GET", "/api/files/list?path=diskonly", "").await.json();
+    let inner_names: Vec<String> = inner["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["name"].as_str().unwrap_or("").to_string())
+        .collect();
+    assert!(
+        inner_names.iter().any(|n| n == "inner.txt"),
+        "subfolder listing skipped a file on disk: {inner_names:?}"
+    );
+}
