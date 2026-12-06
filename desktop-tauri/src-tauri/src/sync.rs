@@ -499,7 +499,7 @@ fn delete_blocked(settings: &Settings) -> String {
 pub fn load() -> Runtime {
     let settings = fs::read(settings_path())
         .ok()
-        .and_then(|x| serde_json::from_slice(&x).ok())
+        .and_then(|x| parse_settings(&x).ok())
         .unwrap_or_else(defaults);
     let password = crate::secret::load();
     let running = !password.is_empty();
@@ -543,6 +543,14 @@ pub fn save_settings(settings: &Settings, password: &str) -> Result<(), String> 
         crate::secret::save(password)?;
     }
     Ok(())
+}
+
+// parse_settings tolerates a byte-order mark. An editor or a PowerShell one-liner that saves the
+// file as "UTF8" prepends one, and serde rejects the whole document over it -- the client then fell
+// back to the defaults, forgot the server address, and stopped syncing with no visible cause.
+fn parse_settings(bytes: &[u8]) -> Result<Settings, serde_json::Error> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    serde_json::from_slice(bytes)
 }
 
 pub fn is_auth_error(message: &str) -> bool {
@@ -4858,6 +4866,18 @@ mod tests {
         assert!(d.server_url.is_empty());
         assert!(validate(&d).is_err());
         assert!(validate(&Settings { server_url: "https://drive.example.com".into(), ..d }).is_ok());
+    }
+
+    // A byte-order mark must not throw the whole configuration away: it silently reset the app to
+    // the defaults and stopped every sync.
+    #[test]
+    fn settings_survive_a_byte_order_mark() {
+        let body = br#"{"server_url":"https://drive.example.com","sync_folder":"C:\\Sync"}"#;
+        let mut marked = vec![0xEF, 0xBB, 0xBF];
+        marked.extend_from_slice(body);
+        let parsed = parse_settings(&marked).expect("a BOM is not a syntax error");
+        assert_eq!(parsed.server_url, "https://drive.example.com");
+        assert_eq!(parse_settings(body).unwrap().sync_folder, r"C:\Sync");
     }
 
     #[test]
