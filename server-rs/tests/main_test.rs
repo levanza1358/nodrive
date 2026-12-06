@@ -1878,6 +1878,11 @@ async fn startup_keeps_case_duplicates_with_different_content() {
         );
         t.state.save_locked(&mut meta).unwrap();
     }
+    // Off Windows the two spellings are two files, so the second one must exist: a row with no file
+    // and no blob behind it is tombstoned by reconcile, which is not what this test is about.
+    if !cfg!(windows) {
+        std::fs::write(t.data.join("note.txt"), b"seven!!").unwrap();
+    }
     t.restart();
     let meta = t.state.meta.lock().unwrap();
     if cfg!(windows) {
