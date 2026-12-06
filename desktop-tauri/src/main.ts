@@ -96,7 +96,7 @@ root.innerHTML = `
       <button id="themeButton" class="theme-button" type="button" aria-label="Switch to dark mode"><span id="themeIcon" class="ico">${icon("moon")}</span><span id="themeLabel">Dark mode</span></button>
       <div class="sidebar-footer">
         <div id="sideStatusDot" class="status-dot paused"></div>
-        <div><small>SYNC STATUS</small><strong id="sideStatus">Loading…</strong></div>
+        <strong id="sideStatus">Loading…</strong>
       </div>
       <p class="build-stamp" id="buildStamp" title="Installed build">—</p>
     </aside>
@@ -107,41 +107,39 @@ root.innerHTML = `
 
       <section class="page active" data-view="overview">
         <header class="page-header">
-          <div><h1>Overview</h1><p class="subtitle">Local and server files stay in sync.</p></div>
-          <button id="syncButton" class="button primary" disabled><span id="syncButtonIcon" class="ico">${icon("play")}</span><span id="syncButtonText">Loading</span></button>
+          <h1>Overview</h1>
+          <div class="header-actions"><button id="retryButton" class="button secondary hidden">Try again</button><button id="syncButton" class="button primary" disabled><span id="syncButtonIcon" class="ico">${icon("play")}</span><span id="syncButtonText">Loading</span></button></div>
         </header>
 
         <section class="sync-panel">
           <div class="sync-visual"><div id="heroIcon" class="sync-icon paused">${icon("activity")}</div><span id="heroPulse" class="pulse hidden"></span></div>
           <div class="sync-copy"><div class="status-line"><span id="heroStatus">Setting up NoDrive</span><span id="heroPill" class="status-pill paused">Loading</span></div><p id="heroDetail">Reading app settings…</p><p id="lastSync" class="last-sync">Never synced</p></div>
-          <button id="retryButton" class="button secondary hidden">Try again</button>
+          <div class="sync-counts">
+            <div><strong id="activityCount">0</strong><small>Activity</small></div>
+            <div><strong id="failedCount">0</strong><small>Failed</small></div>
+          </div>
         </section>
 
-        <div class="stat-grid">
-          <article class="stat-card"><span class="stat-icon blue">${icon("activity")}</span><div><small>ACTIVITY</small><strong id="activityCount">0</strong><span>recent operations</span></div></article>
-          <article class="stat-card"><span class="stat-icon red">${icon("alert")}</span><div><small>FAILED</small><strong id="failedCount">0</strong><span>need attention</span></div></article>
-        </div>
-
         <div class="content-grid">
-          <section class="panel"><div class="panel-head"><div><h2>Recent activity</h2><p>Latest changes from this device</p></div><button class="text-button" data-go="activity">View all</button></div><div id="recentActivity" class="activity-list"></div></section>
-          <section class="panel quick-panel"><div class="panel-head"><div><h2>Quick access</h2><p>Your folder and connection</p></div></div><button id="openFolderButton" class="quick-action"><span class="quick-icon">${icon("folder")}</span><span><strong>Open sync folder</strong><small id="folderSummary">Not selected</small></span><span class="ico chevron">${icon("chevron")}</span></button><button class="quick-action" data-go="settings"><span class="quick-icon">${icon("link")}</span><span><strong>Connection settings</strong><small id="serverSummary">Not configured</small></span><span class="ico chevron">${icon("chevron")}</span></button><button id="openLogButton" class="quick-action"><span class="quick-icon">${icon("log")}</span><span><strong>Open diagnostic log</strong><small>For troubleshooting</small></span><span class="ico chevron">${icon("chevron")}</span></button></section>
+          <section class="panel"><div class="panel-head"><h2>Recent activity</h2><button class="text-button" data-go="activity">View all</button></div><div id="recentActivity" class="activity-list"></div></section>
+          <section class="panel quick-panel"><div class="panel-head"><h2>Quick access</h2></div><button id="openFolderButton" class="quick-action"><span class="quick-icon">${icon("folder")}</span><span><strong>Open sync folder</strong><small id="folderSummary">Not selected</small></span><span class="ico chevron">${icon("chevron")}</span></button><button class="quick-action" data-go="settings"><span class="quick-icon">${icon("link")}</span><span><strong>Connection settings</strong><small id="serverSummary">Not configured</small></span><span class="ico chevron">${icon("chevron")}</span></button><button id="openLogButton" class="quick-action"><span class="quick-icon">${icon("log")}</span><span><strong>Open diagnostic log</strong></span><span class="ico chevron">${icon("chevron")}</span></button></section>
         </div>
       </section>
 
       <section class="page" data-view="activity">
-        <header class="page-header compact"><div><h1>Activity</h1><p class="subtitle">Recent transfers, cleared after 5 minutes. Failures stay under Failed.</p></div><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear activity</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
+        <header class="page-header compact"><h1>Activity</h1><div class="header-actions"><button id="clearActivityButton" class="button secondary">Clear</button><button id="activityRetryButton" class="button secondary">Sync now</button></div></header>
         <div class="filter-tabs" role="tablist" aria-label="Activity filter"><button class="active" data-filter="all" role="tab">All <span id="allCount">0</span></button><button data-filter="failed" role="tab">Failed <span id="filterFailedCount">0</span></button></div>
         <section class="panel list-panel"><div id="activityList" class="activity-list full"></div></section>
       </section>
 
       <section class="page" data-view="settings">
-        <header class="page-header compact"><div><h1>Settings</h1><p class="subtitle">Server, local folder, and app behavior.</p></div></header>
+        <header class="page-header compact"><h1>Settings</h1></header>
         <form id="settingsForm" class="settings-layout">
-          <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><div><h2>Server connection</h2><p>Credentials are securely stored in <span id="secretStoreHint">this computer's credential store</span>.</p></div></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS is required except for localhost development servers.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to use the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><div><h2>Local folder</h2><p>Choose which paths are mirrored to the server.</p></div></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions are also propagated to the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Relative folders, separated by commas or new lines. Empty includes everything.</p><button id="pickFoldersButton" type="button" class="button secondary folder-pick">Choose folders from the server…</button><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards. Excluded paths are never transferred or deleted.</p></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><div><h2>Transfer and schedule</h2><p>Control network use and automatic checks.</p></div></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 means unlimited. The limit applies to each upload or download.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously. Otherwise the server is checked at this interval while resumed; local edits sync as soon as they settle.</p><label for="transferParallelism">Simultaneous transfers</label><input id="transferParallelism" type="number" min="1" max="8" step="1" value="4"><p class="field-help">How many files move at once. 4 suits most links; use 1 on a very slow or metered connection.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>NoDrive runs in the system tray after you sign in.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
-          <section class="panel settings-card release-card"><div class="section-title"><span>${icon("info")}</span><div><h2>Release notes</h2><p>What changed in each version.</p></div></div><div id="releaseList" class="release-list"><p class="field-help">Loading release notes…</p></div><p class="field-help">Notes come from the release feed, so they need a working connection to git.miraya.my.id.</p></section>
-          <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><div><h2>Reset client data</h2><p>Return this app to its factory state.</p></div></div><p class="field-help">Removes the saved server, password, sync baselines, and logs from this computer, and turns off <span id="autostartResetHint">start at login</span>. Files already synchronized are <strong>not</strong> deleted: they stay on this PC and on the server. After a reset you link a new empty folder.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><h2>Server connection</h2></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS required except on localhost.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to keep the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><p class="field-help">Saved in <span id="secretStoreHint">this computer's credential store</span>.</p><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><h2>Local folder</h2></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions here also delete on the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Empty syncs everything.</p><button id="pickFoldersButton" type="button" class="button secondary folder-pick">Choose folders from the server…</button><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards.</p></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><h2>Transfer and schedule</h2></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 is unlimited, per transfer.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously.</p><label for="transferParallelism">Simultaneous transfers</label><input id="transferParallelism" type="number" min="1" max="8" step="1" value="4"><p class="field-help">4 suits most connections.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>Runs in the system tray.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
+          <section class="panel settings-card release-card"><div class="section-title"><span>${icon("info")}</span><h2>Release notes</h2></div><div id="releaseList" class="release-list"><p class="field-help">Loading release notes…</p></div></section>
+          <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><h2>Reset client data</h2></div><p class="field-help">Removes the saved server, password, baselines, and logs from this PC, and turns off <span id="autostartResetHint">start at login</span>. Synchronized files stay on this PC and on the server.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
           <div class="save-bar" id="saveBar" data-dirty="false"><div><strong id="saveTitle">Unsaved changes</strong><span id="saveHint">Save to restart sync with the new configuration.</span></div><button id="saveButton" type="submit" class="button primary">Save settings</button></div>
         </form>
       </section>
@@ -151,16 +149,16 @@ root.innerHTML = `
     <form id="setupForm" class="panel setup-card" novalidate>
       <div class="brand"><img class="brand-mark" src="${logo}" alt="" width="34" height="34"><strong>NoDrive</strong></div>
       <h1 id="setupTitle">Sign in</h1>
-      <p class="subtitle">Enter your server address and password once. Your files appear in the NoDrive folder in Explorer.</p>
+      <p class="subtitle">Your files appear in the NoDrive folder.</p>
       <label for="setupServerUrl">Server address</label>
       <input id="setupServerUrl" name="setupServerUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required autocomplete="url">
-      <p class="field-help">NoDrive server installed on your own machine or VPS. HTTPS is required except for localhost.</p>
+      <p class="field-help">HTTPS required except on localhost.</p>
       <label for="setupPassword">Password</label>
       <div class="password-field"><input id="setupPassword" name="setupPassword" type="password" autocomplete="current-password" required><button id="setupShowPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div>
-      <p class="field-help">Stored in <span id="setupSecretStore">this computer's credential store</span>. This window will not open again.</p>
+      <p class="field-help">Saved in <span id="setupSecretStore">this computer's credential store</span>.</p>
       <label for="setupFolder">Sync folder</label>
       <div class="setup-folder-row"><input id="setupFolder" name="setupFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" autocomplete="off"><button id="setupBrowse" class="button secondary" type="button">Choose…</button></div>
-      <p class="field-help">Must be empty the first time. Files already there are never touched, but the folder cannot be mirrored over them.</p>
+      <p class="field-help">Must be empty the first time.</p>
       <div id="setupError" class="setup-error hidden" role="alert"></div>
       <div class="form-actions"><button id="setupSubmit" class="button primary" type="submit">Sign in</button><span id="setupResult" class="test-result" aria-live="polite"></span></div>
     </form>
