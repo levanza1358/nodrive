@@ -178,32 +178,30 @@ fn install(release: &Release, version: &str) -> Result<(), String> {
         return Err(format!("checksum mismatch: expected {expected}, got {actual}"));
     }
     sync::log_line("Info", "Update", "", format!("downloaded and verified {version}"));
-    // /UPDATE keeps the settings and the stored password; /S makes it silent. The child is left to
-    // run on its own: it has to outlive this process, since the executable it replaces is ours.
-    // A silent install does not start the app, so the chain ends by launching it again: an update
-    // must never leave the user with no client running. `timeout` is not used here on purpose: it
-    // needs a console and fails when the wrapper is detached, which pops an error window.
-    let app = std::env::current_exe().map_err(|e| e.to_string())?;
-    spawn_wrapper(&exe, &app, &dir)?;
+    // /UPDATE keeps the settings and the stored password, /S makes it silent, and /R is what puts
+    // the client back: .onInstSuccess runs the new binary again. The installer is spawned detached
+    // so it outlives this process, which is the executable it is about to replace.
+    spawn_installer(&exe)?;
     sync::log_line("Info", "Update", "", "installer started, exiting".to_string());
     std::process::exit(0);
 }
 
-// spawn_wrapper writes a .cmd next to the installer and runs it detached. A .cmd file is used
-// instead of a quoted `/C` one-liner because the quoting breaks once paths reach the installer, and
-// `start` is not used at all: it needs a console, which a detached parent does not have.
+// installer_args builds the silent upgrade command line. A client started at login keeps its
+// --hidden flag across the restart, so an update never pops the window in the user's face.
+fn installer_args(hidden: bool) -> Vec<String> {
+    let mut args = vec!["/S".to_string(), "/UPDATE".to_string(), "/R".to_string()];
+    if hidden {
+        args.push("/ARGS".to_string());
+        args.push("--hidden".to_string());
+    }
+    args
+}
+
 #[cfg(windows)]
-fn spawn_wrapper(exe: &Path, app: &Path, dir: &Path) -> Result<(), String> {
-    let script = dir.join("update.cmd");
-    let body = format!(
-        "@echo off\r\n\
-         \"{}\" /S /UPDATE\r\n\
-         start \"\" \"{}\"\r\n",
-        exe.display(),
-        app.display()
-    );
-    fs::write(&script, body).map_err(|e| format!("cannot write the update script: {e}"))?;
-    Command::new(&script)
+fn spawn_installer(exe: &Path) -> Result<(), String> {
+    let hidden = std::env::args().any(|x| x == "--hidden");
+    Command::new(exe)
+        .args(installer_args(hidden))
         .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
         .spawn()
         .map(|_| ())
@@ -211,7 +209,7 @@ fn spawn_wrapper(exe: &Path, app: &Path, dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn spawn_wrapper(_exe: &Path, _app: &Path, _dir: &Path) -> Result<(), String> {
+fn spawn_installer(_exe: &Path) -> Result<(), String> {
     Err("auto-update is Windows only".to_string())
 }
 
@@ -238,11 +236,7 @@ fn staging_dir() -> Result<PathBuf, String> {
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     if let Ok(entries) = fs::read_dir(&dir) {
         for entry in entries.flatten() {
-            if entry
-                .path()
-                .extension()
-                .is_some_and(|x| x == "exe" || x == "cmd")
-            {
+            if entry.path().extension().is_some_and(|x| x == "exe") {
                 let _ = fs::remove_file(entry.path());
             }
         }
@@ -310,7 +304,7 @@ pub fn newer(candidate: &str, current: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{notes, newer, parse_checksums, parse_version};
+    use super::{installer_args, notes, newer, parse_checksums, parse_version};
 
     // A release without notes would render as an empty card, so it is dropped instead.
     #[test]
@@ -327,6 +321,21 @@ mod tests {
         assert_eq!(list[0].date, "2026-12-02");
         assert_eq!(list[0].notes, "Fix a.");
         assert_eq!(list[1].version, "0.1.1");
+    }
+
+    // /R is what brings the client back after the swap; dropping it leaves the user with no app.
+    #[test]
+    fn installer_restarts_the_app() {
+        assert_eq!(
+            installer_args(false),
+            vec!["/S", "/UPDATE", "/R"],
+            "silent upgrade must relaunch"
+        );
+        assert_eq!(
+            installer_args(true),
+            vec!["/S", "/UPDATE", "/R", "/ARGS", "--hidden"],
+            "an autostart client must come back hidden"
+        );
     }
 
     #[test]

@@ -2,11 +2,6 @@ $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $root "dist"
 
-Get-Process -Name nodrive -ErrorAction SilentlyContinue | ForEach-Object {
-    Write-Host "Menghentikan client lama PID $($_.Id)"
-    Stop-Process -Id $_.Id -Force
-}
-
 # Every build gets its own version so the installer upgrades cleanly instead of overwriting the
 # previous one with the same number. tauri.conf.json drives the three files that carry it.
 node (Join-Path $PSScriptRoot "bump-version.mjs") | Out-Host
