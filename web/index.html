@@ -41,6 +41,7 @@
     <symbol id="i-restore" viewBox="0 0 16 16"><path d="M2.8 8a5.2 5.2 0 1 0 1.9-4"/><path d="M2.6 2.5v3.2h3.2"/><path d="M8 5.6V8l1.8 1.2"/></symbol>
     <symbol id="i-x" viewBox="0 0 16 16"><path d="M4.2 4.2 11.8 11.8M11.8 4.2 4.2 11.8"/></symbol>
     <symbol id="i-dots" viewBox="0 0 16 16"><circle cx="3.4" cy="8" r="1.5" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.5" fill="currentColor" stroke="none"/><circle cx="12.6" cy="8" r="1.5" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 16 16"><path d="M2.6 4.4h10.8M2.6 8h10.8M2.6 11.6h10.8"/></symbol>
     <symbol id="i-check" viewBox="0 0 16 16"><path d="m3.2 8.4 3.2 3.2 6.4-7"/></symbol>
     <symbol id="i-chevron" viewBox="0 0 16 16"><path d="m6.2 3.6 4.4 4.4-4.4 4.4"/></symbol>
     <symbol id="i-cloud" viewBox="0 0 16 16"><path d="M4.6 12.4h7a2.7 2.7 0 0 0 .3-5.4 3.9 3.9 0 0 0-7.5-1 3.2 3.2 0 0 0 .2 6.4Z"/></symbol>
@@ -70,8 +71,9 @@
   </section>
 
   <div id="appView" class="app hidden">
-    <aside class="sidebar">
-      <div class="brand"><img class="brand-mark small" src="/icons/icon.png" alt="" width="34" height="34"><span><strong>NoDrive</strong><small>Personal cloud</small></span></div>
+    <button id="navScrim" class="nav-scrim" type="button" tabindex="-1" aria-label="Close navigation"></button>
+    <aside class="sidebar" id="appSidebar">
+      <div class="brand"><img class="brand-mark small" src="/icons/icon.png" alt="" width="34" height="34"><span><strong>NoDrive</strong><small>Personal cloud</small></span><button id="sidebarClose" class="sidebar-close icon-button" type="button" aria-label="Close navigation"><svg class="ic" aria-hidden="true"><use href="#i-x"/></svg></button></div>
       <nav aria-label="Main navigation">
         <button data-view="dashboard"><span aria-hidden="true"><svg class="ic"><use href="#i-grid"/></svg></span>Dashboard</button>
         <button data-view="files" class="nav-active"><span aria-hidden="true"><svg class="ic"><use href="#i-folder"/></svg></span>Files</button>
@@ -119,6 +121,13 @@
       <div id="trashPager" class="pager hidden"><button id="trashPrev" class="secondary" type="button">Previous</button><span id="trashPageInfo" aria-live="polite"></span><button id="trashNext" class="secondary" type="button">Next</button></div>
       <div id="uploadStatus" class="upload-status hidden" role="status"><span id="uploadText"></span><div class="transfer-bar"><progress id="uploadProgress" max="100" value="0" aria-label="Transfer progress"></progress><span id="transferPercent" class="transfer-percent">0%</span></div></div>
     </main>
+    <nav class="tabbar" aria-label="Views">
+      <button data-view="files" class="nav-active"><span aria-hidden="true"><svg class="ic"><use href="#i-folder"/></svg></span>Files</button>
+      <button data-view="recent"><span aria-hidden="true"><svg class="ic"><use href="#i-clock"/></svg></span>Recent</button>
+      <button data-view="starred"><span aria-hidden="true"><svg class="ic"><use href="#i-star"/></svg></span>Starred</button>
+      <button data-view="trash"><span aria-hidden="true"><svg class="ic"><use href="#i-trash"/></svg></span>Trash</button>
+      <button id="navMoreButton" type="button" aria-controls="appSidebar" aria-expanded="false"><span aria-hidden="true"><svg class="ic"><use href="#i-menu"/></svg></span>More</button>
+    </nav>
   </div>
 
   <dialog id="previewDialog">
