@@ -1,32 +1,34 @@
 :root {
   color-scheme: light;
   font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
-  --bg: #f5f7fb;
-  --panel: #ffffff;
-  --panel-soft: #f9fbfd;
-  --text: #172033;
-  --muted: #69768a;
-  --line: #e2e8f1;
-  --accent: #2563eb;
-  --accent-hover: #1d55cf;
-  --danger: #d94b5b;
-  --sidebar: #14213a;
-  --shadow: 0 8px 30px rgba(35, 50, 75, .08);
+  --bg: #f6f1e7;
+  --panel: #fffdf9;
+  --panel-soft: #faf5ec;
+  --text: #17130f;
+  --muted: #6b6154;
+  --line: #e6ddcc;
+  --accent: #b4470f;
+  --accent-hover: #96390a;
+  --on-accent: #fffaf3;
+  --danger: #a8321f;
+  --sidebar: #17130f;
+  --shadow: 0 8px 30px rgba(46, 32, 14, .10);
 }
 
 :root.dark {
   color-scheme: dark;
-  --bg: #0f1724;
-  --panel: #151e2d;
-  --panel-soft: #1a2536;
-  --text: #e8edf5;
-  --muted: #9ba9bd;
-  --line: #2a374b;
-  --accent: #6d9cff;
-  --accent-hover: #8eb1ff;
-  --danger: #ff7483;
-  --sidebar: #0b1220;
-  --shadow: 0 8px 30px rgba(0, 0, 0, .25);
+  --bg: #100e0c;
+  --panel: #1a1613;
+  --panel-soft: #211c17;
+  --text: #f2ebdf;
+  --muted: #a89b88;
+  --line: #302821;
+  --accent: #ff9a5a;
+  --accent-hover: #ffb583;
+  --on-accent: #17120e;
+  --danger: #ff8f80;
+  --sidebar: #0b0908;
+  --shadow: 0 8px 30px rgba(0, 0, 0, .5);
 }
 
 :root { --ease: cubic-bezier(.22, 1, .36, 1); --speed: .16s; --raise: color-mix(in srgb, var(--text) 4%, transparent); }
@@ -68,7 +70,7 @@ img.brand-mark { padding: 0; background: none; border-radius: 0; object-fit: con
 .error { min-height: 21px; margin: 12px 0 0; color: var(--danger); font-size: 12.5px; }
 
 /* Buttons */
-.primary, .upload-button { display: inline-flex; min-height: 36px; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border: 1px solid transparent; border-radius: 8px; background: var(--accent); color: white; font-size: 13px; font-weight: 500; text-align: center; text-decoration: none; }
+.primary, .upload-button { display: inline-flex; min-height: 36px; align-items: center; justify-content: center; gap: 8px; padding: 0 14px; border: 1px solid transparent; border-radius: 8px; background: var(--accent); color: var(--on-accent); font-size: 13px; font-weight: 500; text-align: center; text-decoration: none; }
 .primary .ic, .upload-button .ic { width: 15px; height: 15px; }
 .primary:hover, .upload-button:hover { background: var(--accent-hover); }
 .secondary, .icon-button { display: inline-flex; min-height: 36px; align-items: center; justify-content: center; gap: 8px; padding: 0 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--text); font-size: 13px; font-weight: 500; }
