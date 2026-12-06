@@ -311,6 +311,9 @@ dialog::backdrop { background: color-mix(in srgb, var(--sidebar) 58%, transparen
 .preview-body.preview-wide { place-items: start stretch; align-content: start; gap: 8px; }
 .preview-pages { display: grid; gap: 10px; justify-items: center; width: 100%; }
 .preview-pages canvas { max-width: 100%; height: auto; border-radius: 8px; background: var(--panel); box-shadow: var(--shadow); }
+#previewDialog { min-height: min(240px, 50vh); }
+.preview-spinner { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+.preview-body > img, .preview-body > iframe, .preview-body > pre { animation: fade-in .18s var(--ease); }
 .preview-sheets { display: flex; flex-wrap: wrap; gap: 4px; }
 .preview-sheets button { min-height: 30px; padding: 0 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--muted); font: inherit; font-size: 12px; font-weight: 600; }
 .preview-sheets button[aria-pressed="true"] { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--panel)); color: var(--text); }
