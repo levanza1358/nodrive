@@ -122,7 +122,7 @@ root.innerHTML = `
 
         <div class="content-grid">
           <section class="panel"><div class="panel-head"><h2>Recent activity</h2><button class="text-button" data-go="activity">View all</button></div><div id="recentActivity" class="activity-list"></div></section>
-          <section class="panel quick-panel"><div class="panel-head"><h2>Quick access</h2></div><button id="openFolderButton" class="quick-action"><span class="quick-icon">${icon("folder")}</span><span><strong>Open sync folder</strong><small id="folderSummary">Not selected</small></span><span class="ico chevron">${icon("chevron")}</span></button><button class="quick-action" data-go="settings"><span class="quick-icon">${icon("link")}</span><span><strong>Connection settings</strong><small id="serverSummary">Not configured</small></span><span class="ico chevron">${icon("chevron")}</span></button><button id="openLogButton" class="quick-action"><span class="quick-icon">${icon("log")}</span><span><strong>Open diagnostic log</strong></span><span class="ico chevron">${icon("chevron")}</span></button></section>
+          <section class="panel quick-panel"><div class="panel-head"><h2>Quick access</h2></div><button id="openFolderButton" class="quick-action"><span class="quick-icon">${icon("folder")}</span><span><strong>Open sync folder</strong><small id="folderSummary">Not selected</small></span><span class="ico chevron">${icon("chevron")}</span></button><button class="quick-action" data-go="settings"><span class="quick-icon">${icon("link")}</span><span><strong>Connection settings</strong><small id="serverSummary">Not configured</small></span><span class="ico chevron">${icon("chevron")}</span></button><button id="openLogButton" class="quick-action"><span class="quick-icon">${icon("log")}</span><span><strong>Open diagnostic log</strong></span><span class="ico chevron">${icon("chevron")}</span></button><button id="openTrashButton" class="quick-action"><span class="quick-icon">${icon("trash")}</span><span><strong>Trash and restore</strong><small>Opens in your browser</small></span><span class="ico chevron">${icon("chevron")}</span></button></section>
         </div>
       </section>
 
@@ -628,6 +628,7 @@ document.addEventListener("keydown", (event) => {
 });
 element("openFolderButton").addEventListener("click", openFolder);
 element("openLogButton").addEventListener("click", () => run(() => invoke("open_log"), "Could not open log"));
+element("openTrashButton").addEventListener("click", () => run(() => invoke("open_web", { view: "trash" }), "Could not open the trash"));
 ["activityList", "recentActivity"].forEach((id) => element(id).addEventListener("click", (event) => {
   const row = (event.target as HTMLElement).closest<HTMLElement>("button[data-activity-path]");
   if (row) void run(() => invoke("open_activity_path", { path: row.dataset.activityPath ?? "" }), "Could not open item");

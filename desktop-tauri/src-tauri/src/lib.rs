@@ -340,18 +340,23 @@ fn open_log() -> Result<(), String> {
 }
 
 // open_web opens the server's web app in the default browser, using the server this device syncs to.
+// An optional view jumps straight to a section the desktop client has no screen for, such as trash.
 #[tauri::command]
-fn open_web(state: State<'_, AppState>) -> Result<(), String> {
-    open(
-        state
-            .0
-            .lock()
-            .map_err(|e| e.to_string())?
-            .snapshot
-            .settings
-            .server_url
-            .trim_end_matches('/'),
-    )
+fn open_web(state: State<'_, AppState>, view: Option<String>) -> Result<(), String> {
+    let base = state
+        .0
+        .lock()
+        .map_err(|e| e.to_string())?
+        .snapshot
+        .settings
+        .server_url
+        .trim_end_matches('/')
+        .to_string();
+    let url = match view.as_deref() {
+        Some("trash") => format!("{base}/?view=trash"),
+        _ => base,
+    };
+    open(&url)
 }
 
 // open_activity_path opens one activity row: the file with its default app, or the folder itself.
