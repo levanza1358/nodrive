@@ -34,6 +34,16 @@ pub fn method_not_allowed(message: &str) -> Response {
     error_json(405, "method_not_allowed", message)
 }
 
+/// A path is still occupied by a recycled copy. The bin row survives untouched, so the client can
+/// restore or purge it and retry.
+pub fn trash_conflict_json(owner: &str) -> Response {
+    error_json(
+        409,
+        "restore_conflict",
+        &format!("{owner} is still in the trash; restore or purge it first"),
+    )
+}
+
 /// The `net/http` default body for a status with no handler: `404 page not found`. Go's fallthrough
 /// to the static handler produced exactly this, so an unknown API path keeps the same bytes.
 pub fn plain(status: u16, body: &str) -> Response {

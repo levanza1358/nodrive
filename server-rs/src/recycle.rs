@@ -116,6 +116,11 @@ pub async fn recycle(state: &AppState, req: Request<Body>) -> Response {
                 }
             };
             if let Err(e) = result {
+                // A path reused while its old copy sat in the bin is a user-fixable conflict, not a
+                // storage fault: the bin row stays put and the message says what to move.
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    return error_json(409, "restore_conflict", &format!("cannot restore item: {e}"));
+                }
                 return error_json(500, "restore_failed", &format!("cannot restore item: {e}"));
             }
             let version = if is_directory {

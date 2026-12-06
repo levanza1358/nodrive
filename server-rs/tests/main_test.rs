@@ -787,6 +787,244 @@ async fn trash_lists_folder_not_its_contents() {
     );
 }
 
+/// Deleting a folder and restoring it must give back the same tree with its contents. The bin row
+/// is the only handle the user has, so every write path has to leave it alone.
+#[tokio::test]
+async fn trash_folder_delete_and_restore_recreates_the_same_tree() {
+    let t = test_server();
+    t.send("POST", "/api/v1/folders", &json!({"path": "proj"}).to_string()).await;
+    t.put("proj/a.txt", "one").await;
+    t.put("proj/b.txt", "two").await;
+
+    let version = t.state.meta.lock().unwrap().directories["proj"].version.clone();
+    let reply = t
+        .send_with(
+            "DELETE",
+            "/api/v1/folders?path=proj",
+            "",
+            &[("if-match", &format!("\"{version}\""))],
+        )
+        .await;
+    assert_eq!(reply.status, 200, "folder delete failed: {}", reply.text());
+    assert!(!t.data.join("proj").exists(), "folder still on disk after delete");
+    assert_eq!(recycled_paths(&t).await, vec!["proj".to_string()]);
+
+    let restored = t.send("POST", "/api/recycle", &json!({"path": "proj"}).to_string()).await;
+    assert_eq!(restored.status, 200, "folder restore failed: {}", restored.text());
+    assert_eq!(std::fs::read_to_string(t.data.join("proj/a.txt")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(t.data.join("proj/b.txt")).unwrap(), "two");
+    assert!(recycled_paths(&t).await.is_empty(), "bin still holds rows after restore");
+}
+
+/// A folder created on a path whose old copy is still in the bin used to overwrite the trash row.
+/// The bin then listed only the stranded children and restore answered 404 for the folder.
+#[tokio::test]
+async fn trash_folder_create_over_recycled_path_is_refused() {
+    let t = test_server();
+    t.send("POST", "/api/v1/folders", &json!({"path": "proj"}).to_string()).await;
+    t.put("proj/a.txt", "one").await;
+    let version = t.state.meta.lock().unwrap().directories["proj"].version.clone();
+    t.send_with(
+        "DELETE",
+        "/api/v1/folders?path=proj",
+        "",
+        &[("if-match", &format!("\"{version}\""))],
+    )
+    .await;
+
+    let reply = t.send("POST", "/api/v1/folders", &json!({"path": "proj"}).to_string()).await;
+    assert_eq!(reply.status, 409, "create over a bin row must be refused: {}", reply.text());
+
+    assert_eq!(
+        recycled_paths(&t).await,
+        vec!["proj".to_string()],
+        "bin row changed by a refused create"
+    );
+    let restored = t.send("POST", "/api/recycle", &json!({"path": "proj"}).to_string()).await;
+    assert_eq!(restored.status, 200, "restore after refused create: {}", restored.text());
+    assert_eq!(std::fs::read_to_string(t.data.join("proj/a.txt")).unwrap(), "one");
+}
+
+/// Re-uploading a name that still sits in the bin used to drop the archived copy: the bin emptied
+/// and the old content became unreachable.
+#[tokio::test]
+async fn trash_file_upload_over_recycled_path_is_refused() {
+    let t = test_server();
+    t.put("a.txt", "old-content").await;
+    t.delete("a.txt").await;
+    assert_eq!(recycled_paths(&t).await, vec!["a.txt".to_string()]);
+
+    let reply = t.put("a.txt", "new-content").await;
+    assert_eq!(reply.status, 409, "upload over a bin row must be refused: {}", reply.text());
+    assert_eq!(recycled_paths(&t).await, vec!["a.txt".to_string()], "bin row lost");
+
+    let restored = t.send("POST", "/api/recycle", &json!({"path": "a.txt"}).to_string()).await;
+    assert_eq!(restored.status, 200, "restore after refused upload: {}", restored.text());
+    assert_eq!(std::fs::read_to_string(t.data.join("a.txt")).unwrap(), "old-content");
+}
+
+/// Writing inside a deleted folder used to revive the folder silently, which dropped it out of the
+/// bin so a whole-folder restore was no longer possible.
+#[tokio::test]
+async fn trash_write_inside_recycled_folder_is_refused() {
+    let t = test_server();
+    t.send("POST", "/api/v1/folders", &json!({"path": "proj"}).to_string()).await;
+    t.put("proj/a.txt", "one").await;
+    let version = t.state.meta.lock().unwrap().directories["proj"].version.clone();
+    t.send_with(
+        "DELETE",
+        "/api/v1/folders?path=proj",
+        "",
+        &[("if-match", &format!("\"{version}\""))],
+    )
+    .await;
+
+    let reply = t.put("proj/new.txt", "fresh").await;
+    assert_eq!(reply.status, 409, "write inside a recycled folder must be refused: {}", reply.text());
+    assert_eq!(recycled_paths(&t).await, vec!["proj".to_string()], "bin row dropped");
+
+    let restored = t.send("POST", "/api/recycle", &json!({"path": "proj"}).to_string()).await;
+    assert_eq!(restored.status, 200, "folder restore after refused write: {}", restored.text());
+    assert_eq!(std::fs::read_to_string(t.data.join("proj/a.txt")).unwrap(), "one");
+    assert!(!t.data.join("proj/new.txt").exists(), "refused write left a file on disk");
+}
+
+/// Renaming onto a path that is still in the bin destroyed the destination's trash row the same way
+/// a create did.
+#[tokio::test]
+async fn trash_rename_onto_recycled_path_is_refused() {
+    let t = test_server();
+    t.send("POST", "/api/v1/folders", &json!({"path": "proj"}).to_string()).await;
+    t.put("proj/a.txt", "one").await;
+    let version = t.state.meta.lock().unwrap().directories["proj"].version.clone();
+    t.send_with(
+        "DELETE",
+        "/api/v1/folders?path=proj",
+        "",
+        &[("if-match", &format!("\"{version}\""))],
+    )
+    .await;
+
+    t.send("POST", "/api/v1/folders", &json!({"path": "other"}).to_string()).await;
+    t.put("other/b.txt", "two").await;
+    let from_version = t.state.meta.lock().unwrap().directories["other"].version.clone();
+    let reply = t
+        .send(
+            "POST",
+            "/api/v1/rename",
+            &json!({"from": "other", "to": "proj", "version": from_version}).to_string(),
+        )
+        .await;
+    assert_eq!(reply.status, 409, "rename onto a bin row must be refused: {}", reply.text());
+
+    assert_eq!(recycled_paths(&t).await, vec!["proj".to_string()], "bin rows changed");
+    assert_eq!(std::fs::read_to_string(t.data.join("other/b.txt")).unwrap(), "two");
+
+    let restored = t.send("POST", "/api/recycle", &json!({"path": "proj"}).to_string()).await;
+    assert_eq!(restored.status, 200, "restore after refused rename: {}", restored.text());
+    assert_eq!(std::fs::read_to_string(t.data.join("proj/a.txt")).unwrap(), "one");
+}
+
+/// Restoring onto a path that is now a file (or the reverse) used to reach the filesystem and fail
+/// with a raw OS error behind a 500. It is a user-fixable conflict, and the bin row must survive.
+/// The write paths refuse to create this shape now, so the state is planted: it is exactly what a
+/// state file written by the older server holds.
+#[tokio::test]
+async fn trash_restore_onto_occupied_path_is_a_conflict() {
+    let mut meta = nodrive_server::state::Metadata::default();
+    meta.next_change_id = 20;
+    let t = Utc::now();
+    // A recycled file whose path is now a folder.
+    meta.files.insert(
+        "doc.txt".into(),
+        nodrive_server::state::FileState {
+            version: "2".into(),
+            hash: "h".into(),
+            size: 3,
+            deleted: true,
+            recycled: true,
+            explicitly_trashed: true,
+            modified_at: t,
+        },
+    );
+    meta.versions.insert(
+        "doc.txt".into(),
+        vec![nodrive_server::state::VersionEntry {
+            version: "1".into(),
+            hash: "h".into(),
+            size: 3,
+            blob: "blob-1".into(),
+            created_at: t,
+        }],
+    );
+    meta.directories.insert(
+        "doc.txt".into(),
+        nodrive_server::state::DirectoryState {
+            version: "3".into(),
+            deleted: false,
+            recycled: false,
+            explicitly_trashed: false,
+            modified_at: t,
+        },
+    );
+    // A recycled folder whose path is now a file.
+    meta.directories.insert(
+        "shelf".into(),
+        nodrive_server::state::DirectoryState {
+            version: "4".into(),
+            deleted: true,
+            recycled: true,
+            explicitly_trashed: true,
+            modified_at: t,
+        },
+    );
+    meta.files.insert(
+        "shelf".into(),
+        nodrive_server::state::FileState {
+            version: "5".into(),
+            hash: "h".into(),
+            size: 4,
+            deleted: false,
+            recycled: false,
+            explicitly_trashed: false,
+            modified_at: t,
+        },
+    );
+    // Archived content, or startup drops the folder row as unrestorable.
+    meta.files.insert(
+        "shelf/x.txt".into(),
+        nodrive_server::state::FileState {
+            version: "6".into(),
+            hash: "h".into(),
+            size: 2,
+            deleted: true,
+            recycled: true,
+            explicitly_trashed: false,
+            modified_at: t,
+        },
+    );
+    meta.versions.insert(
+        "shelf/x.txt".into(),
+        vec![nodrive_server::state::VersionEntry {
+            version: "6".into(),
+            hash: "h".into(),
+            size: 2,
+            blob: "blob-2".into(),
+            created_at: t,
+        }],
+    );
+
+    let t = with_existing_state(Some(&state_json(meta)), |_| {}, |_| {});
+    let reply = t.send("POST", "/api/recycle", &json!({"path": "doc.txt"}).to_string()).await;
+    assert_eq!(reply.status, 409, "file restore onto a folder: {}", reply.text());
+    let reply = t.send("POST", "/api/recycle", &json!({"path": "shelf"}).to_string()).await;
+    assert_eq!(reply.status, 409, "folder restore onto a file: {}", reply.text());
+
+    let bin = recycled_paths(&t).await;
+    assert!(bin.iter().any(|p| p == "doc.txt"), "file bin row lost: {bin:?}");
+    assert!(bin.iter().any(|p| p == "shelf"), "folder bin row lost: {bin:?}");
+}
+
 #[tokio::test]
 async fn trash_purge_folder_drops_subtree_archives() {
     let t = test_server();

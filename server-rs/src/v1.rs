@@ -204,6 +204,7 @@ async fn put_file(state: &AppState, req: Request<Body>, path: &str, physical: &P
             precondition_error_json("condition does not match current state", current.as_ref())
         }
         Err(CommitError::NotFound) => error_json(404, "not_found", "file not found"),
+        Err(CommitError::Conflict(owner)) => crate::http::trash_conflict_json(&owner),
         Err(CommitError::Io(e)) => error_json(
             500,
             "storage_error",
@@ -231,6 +232,7 @@ async fn delete_file(state: &AppState, req: Request<Body>, path: &str, physical:
             precondition_error_json("If-Match does not match current state", current.as_ref())
         }
         Err(CommitError::NotFound) => error_json(404, "not_found", "file not found"),
+        Err(CommitError::Conflict(owner)) => crate::http::trash_conflict_json(&owner),
         Err(CommitError::Io(e)) => error_json(
             500,
             "delete_failed",
@@ -311,6 +313,15 @@ pub async fn rename(state: &AppState, req: Request<Body>) -> Response {
     let collision = crate::server::case_collision_locked(&meta, &to, true);
     if !collision.is_empty() && collision != from {
         return precondition_error_json("destination already exists under a different case", None);
+    }
+    // The destination's bin row is not free space: moving onto it used to replace the row and drop
+    // the archived copy. A move has no version contract on the destination, so it is always refused.
+    if let Some(owner) = crate::server::trash_conflict_locked(&meta, &to, "") {
+        return error_json(
+            409,
+            "restore_conflict",
+            &format!("{owner} is still in the trash; restore or purge it first"),
+        );
     }
     if from.eq_ignore_ascii_case(&to) {
         return match recase_locked(state, &mut meta, &from, &to, &from_physical, &to_physical, &input.version) {
@@ -682,6 +693,15 @@ pub async fn folders(state: &AppState, req: Request<Body>) -> Response {
     };
     let mut meta = state.meta.lock().unwrap();
     if method == Method::POST {
+        // Creating a folder on a path whose old copy is still in the bin replaced the trash row, so
+        // the bin then listed only stranded children and restore answered 404.
+        if let Some(owner) = crate::server::trash_conflict_locked(&meta, &path, "") {
+            return error_json(
+                409,
+                "restore_conflict",
+                &format!("{owner} is still in the trash; restore or purge it first"),
+            );
+        }
         if let Err(e) = std::fs::create_dir_all(&physical) {
             return error_json(500, "storage_error", &format!("cannot create folder: {e}"));
         }

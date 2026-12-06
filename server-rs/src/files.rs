@@ -254,6 +254,13 @@ fn commit_legacy_put(
     hash: &str,
     size: i64,
 ) -> std::io::Result<FileState> {
+    // A recycled row here means the old copy is still in the bin; overwriting it loses the archive.
+    if let Some(owner) = crate::server::trash_conflict_locked(meta, path, "") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{owner} is still in the trash"),
+        ));
+    }
     if let Some(current) = meta.files.get(path).cloned() {
         if !current.deleted {
             match state.archive_locked(meta, path, destination, &current) {

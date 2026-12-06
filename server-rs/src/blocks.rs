@@ -264,6 +264,7 @@ async fn commit(state: &AppState, req: Request<Body>, id: &str, session: &BlockS
             crate::http::precondition_error_json("condition does not match current state", current.as_ref())
         }
         Err(CommitError::NotFound) => error_json(404, "not_found", "file not found"),
+        Err(CommitError::Conflict(owner)) => crate::http::trash_conflict_json(&owner),
         Err(CommitError::Io(e)) => error_json(
             500,
             "storage_error",

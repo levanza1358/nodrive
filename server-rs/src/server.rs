@@ -29,6 +29,9 @@ pub enum CommitError {
     Precondition(Option<FileState>),
     NotFound,
     Io(io::Error),
+    /// The path — or a folder above it — is still sitting in the recycle bin. Overwriting it would
+    /// replace the trash row and throw the archived copy away.
+    Conflict(String),
 }
 
 impl From<io::Error> for CommitError {
@@ -433,6 +436,11 @@ impl AppState {
                 }
             }
         }
+        // A recycled row at this path, or a recycled folder above it, is not free space: writing
+        // here replaced the tombstone and lost the archived version.
+        if let Some(owner) = trash_conflict_locked(meta, path, if_match) {
+            return Err(CommitError::Conflict(owner));
+        }
         if let Some(cur) = &current {
             if !cur.deleted {
                 match self.archive_locked(meta, path, destination, cur) {
@@ -583,6 +591,12 @@ impl AppState {
         let Some(selected) = entries.iter().rev().find(|e| e.version == version).cloned() else {
             return Err(io::ErrorKind::NotFound.into());
         };
+        if restore_blocked_locked(meta, path, false) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("a folder already exists at {path}"),
+            ));
+        }
         let destination = self
             .safe_path(path, false)
             .map_err(|_| io::ErrorKind::InvalidInput)?;
@@ -635,6 +649,16 @@ impl AppState {
             .collect();
         dirs.sort();
         files.sort();
+        // Check every target before touching the disk: a half-restored tree that then failed left
+        // the folder live with only part of its contents, and the rest still flagged as recycled.
+        for path in dirs.iter().chain(files.iter()) {
+            if restore_blocked_locked(meta, path, dirs.contains(path)) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("{} already exists", path),
+                ));
+            }
+        }
         for path in dirs {
             let physical = self
                 .safe_path(&path, false)
@@ -904,6 +928,62 @@ pub fn case_collision_locked(meta: &Metadata, p: &str, include_files: bool) -> S
         }
     }
     String::new()
+}
+
+/// The bin entry a write at `path` would overwrite. `replacing_version` is the version the client
+/// proved it was replacing (`If-Match`); naming the recycled row's own version is a deliberate
+/// recreate from a sync client and is allowed, so it never counts as a conflict. Writing into a
+/// folder that is still in the bin is always refused: that would revive the folder silently and
+/// drop it out of the bin.
+pub fn trash_conflict_locked(meta: &Metadata, path: &str, replacing_version: &str) -> Option<String> {
+    let allowed = |version: &str| !replacing_version.is_empty() && match_header(replacing_version, version);
+    if let Some(st) = meta.files.get(path) {
+        if st.deleted && st.recycled && !allowed(&st.version) {
+            return Some(path.to_string());
+        }
+    }
+    if let Some(d) = meta.directories.get(path) {
+        if d.deleted && d.recycled && !allowed(&d.version) {
+            return Some(path.to_string());
+        }
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    for i in (1..parts.len()).rev() {
+        let parent = parts[..i].join("/");
+        if meta
+            .directories
+            .get(&parent)
+            .map(|d| d.deleted && d.recycled && !allowed(&d.version))
+            .unwrap_or(false)
+        {
+            return Some(parent);
+        }
+    }
+    None
+}
+
+/// Would restoring `path` collide with something live: a file where a folder goes, a folder where a
+/// file goes, or a file sitting on an ancestor directory. Without this the restore reached the
+/// filesystem and failed with a raw OS error (183/5) that the client saw as a 500.
+pub fn restore_blocked_locked(meta: &Metadata, path: &str, want_dir: bool) -> bool {
+    if want_dir {
+        if meta.files.get(path).map(|f| !f.deleted).unwrap_or(false) {
+            return true;
+        }
+        if meta.directories.get(path).map(|d| !d.deleted).unwrap_or(false) {
+            return true;
+        }
+    } else if meta.directories.get(path).map(|d| !d.deleted).unwrap_or(false) {
+        return true;
+    }
+    let parts: Vec<&str> = path.split('/').collect();
+    for i in 1..parts.len() {
+        let parent = parts[..i].join("/");
+        if meta.files.get(&parent).map(|f| !f.deleted).unwrap_or(false) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Register or clear tombstones on parent folders so a stored file is visible in listings.
