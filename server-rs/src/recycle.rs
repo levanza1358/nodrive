@@ -130,10 +130,28 @@ pub async fn recycle(state: &AppState, req: Request<Body>) -> Response {
         }
         Method::DELETE => {
             let raw = query_value(req.uri().query(), "path");
+            let mut meta = state.meta.lock().unwrap();
+            // No `path` empties the bin in one lock and one save. Doing it row by row through this
+            // endpoint rewrites the whole metadata file per item, which is what made emptying a
+            // thousand files take minutes.
+            if raw.is_empty() {
+                let roots = state.recycled_roots(&meta);
+                if roots.is_empty() {
+                    return crate::http::write_json(200, &json!({"purged": 0}));
+                }
+                state.purge_roots_locked(&mut meta, &roots);
+                if let Err(e) = state.save_locked(&mut meta) {
+                    return error_json(
+                        500,
+                        "storage_error",
+                        &format!("cannot persist state: {e}"),
+                    );
+                }
+                return crate::http::write_json(200, &json!({"purged": roots.len()}));
+            }
             let Ok(path) = clean_path(&raw) else {
                 return error_json(404, "not_found", "recycled item not found");
             };
-            let mut meta = state.meta.lock().unwrap();
             let known = meta
                 .directories
                 .get(&path)

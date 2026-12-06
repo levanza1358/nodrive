@@ -676,11 +676,17 @@ impl AppState {
         Ok(())
     }
 
-    pub fn purge_subtree_locked(&self, meta: &mut Metadata, root: &str) {
+    /// Purge every recycled file below one of `roots`. Emptying the bin hands the whole set over at
+    /// once, so one lock and one save cover the whole batch instead of one save per row.
+    pub fn purge_roots_locked(&self, meta: &mut Metadata, roots: &[String]) {
+        if roots.is_empty() {
+            return;
+        }
+        let below = |path: &str| roots.iter().any(|root| paths::subtree_of(path, root));
         let paths: Vec<String> = meta
             .files
             .iter()
-            .filter(|(p, st)| st.deleted && st.recycled && paths::subtree_of(p, root))
+            .filter(|(p, st)| st.deleted && st.recycled && below(p))
             .map(|(p, _)| p.clone())
             .collect();
         for path in paths {
@@ -695,17 +701,40 @@ impl AppState {
                 st.explicitly_trashed = false;
             }
         }
-        meta.shares.retain(|_, sh| {
-            !(sh.path == root || sh.path.starts_with(&format!("{root}/")))
-        });
-        meta.comments.retain(|p, _| !(p == root || p.starts_with(&format!("{root}/"))));
-        self.drop_index(root);
+        meta.shares.retain(|_, sh| !below(&sh.path));
+        meta.comments.retain(|p, _| !below(p));
+        for root in roots {
+            self.drop_index(root);
+        }
         for (path, dir) in meta.directories.iter_mut() {
-            if dir.deleted && dir.recycled && paths::subtree_of(path, root) {
+            if dir.deleted && dir.recycled && below(path) {
                 dir.recycled = false;
                 dir.explicitly_trashed = false;
             }
         }
+    }
+
+    pub fn purge_subtree_locked(&self, meta: &mut Metadata, root: &str) {
+        self.purge_roots_locked(meta, &[root.to_string()]);
+    }
+
+    /// Every row the bin would list, as purge roots. A folder is a root on its own; a file is a
+    /// root when nothing above it is recycled, so a shared subtree is visited once.
+    pub fn recycled_roots(&self, meta: &Metadata) -> Vec<String> {
+        let mut roots: Vec<String> = meta
+            .files
+            .iter()
+            .filter(|(p, st)| st.deleted && st.recycled && !self.has_recycled_ancestor(meta, p))
+            .map(|(p, _)| p.clone())
+            .filter(|p| self.deleted_parent(meta, p).is_empty())
+            .collect();
+        roots.extend(
+            meta.directories
+                .iter()
+                .filter(|(p, d)| d.deleted && d.recycled && !self.has_recycled_ancestor(meta, p))
+                .map(|(p, _)| p.clone()),
+        );
+        roots
     }
 
     pub fn deleted_parent(&self, meta: &Metadata, path: &str) -> String {

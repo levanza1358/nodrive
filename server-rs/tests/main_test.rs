@@ -572,6 +572,57 @@ async fn recycle_and_version_restore_persist() {
 }
 
 #[tokio::test]
+async fn empty_trash_purges_every_row_in_one_request() {
+    let mut t = test_server();
+    for i in 0..40 {
+        t.put(&format!("f{i}.txt"), "one").await;
+        t.delete(&format!("f{i}.txt")).await;
+    }
+    t.send("POST", "/api/v1/folders", &json!({"path": "dir"}).to_string()).await;
+    t.put("dir/a.txt", "two").await;
+    let version = t.state.meta.lock().unwrap().directories["dir"].version.clone();
+    t.send_with(
+        "DELETE",
+        "/api/v1/folders?path=dir",
+        "",
+        &[("if-match", &format!("\"{version}\""))],
+    )
+    .await;
+
+    let roots = t.state.recycled_roots(&t.state.meta.lock().unwrap());
+    assert_eq!(roots.len(), 41, "roots: {roots:?}");
+
+    let purged = t.send("DELETE", "/api/recycle", "").await;
+    assert_eq!(purged.status, 200, "{}", purged.text());
+    assert_eq!(purged.json()["purged"], 41);
+
+    {
+        let meta = t.state.meta.lock().unwrap();
+        assert!(meta.versions.is_empty(), "versions kept: {}", meta.versions.len());
+        assert!(
+            meta.files.values().all(|st| !st.recycled && !st.explicitly_trashed),
+            "a row is still in the bin"
+        );
+        assert!(meta.directories.get("dir").map(|d| !d.recycled).unwrap_or(true));
+    }
+    assert_eq!(recycled_paths(&t).await.len(), 0, "bin not empty");
+
+    // The purge is persisted: a restart must not bring the bin back.
+    t.restart();
+    assert_eq!(recycled_paths(&t).await.len(), 0, "bin came back after restart");
+}
+
+#[tokio::test]
+async fn empty_trash_on_an_empty_bin_is_a_no_op() {
+    let t = test_server();
+    t.put("a.txt", "one").await;
+    let reply = t.send("DELETE", "/api/recycle", "").await;
+    assert_eq!(reply.status, 200, "{}", reply.text());
+    assert_eq!(reply.json()["purged"], 0);
+    assert!(!t.state.meta.lock().unwrap().files["a.txt"].recycled, "live file touched");
+}
+
+#[tokio::test]
 async fn recycle_restore_and_permanent_delete() {
     let t = test_server();
     t.put("a.txt", "one").await;
