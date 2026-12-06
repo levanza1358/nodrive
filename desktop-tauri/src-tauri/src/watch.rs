@@ -129,6 +129,7 @@ mod tests {
             bandwidth_limit_kib: 0,
             schedule_interval_minutes: 0,
             transfer_parallelism: 4,
+            auto_update: true,
         }
     }
 

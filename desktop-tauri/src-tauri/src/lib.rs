@@ -74,6 +74,7 @@ fn save_settings(
     bandwidth_limit_kib: u64,
     schedule_interval_minutes: u64,
     transfer_parallelism: u64,
+    auto_update: bool,
 ) -> Result<Snapshot, String> {
     let settings = Settings {
         server_url: server_url.trim_end_matches('/').to_string(),
@@ -84,6 +85,7 @@ fn save_settings(
         bandwidth_limit_kib,
         schedule_interval_minutes,
         transfer_parallelism,
+        auto_update,
     };
     sync::validate(&settings)?;
     let first_bind = sync::is_new_binding(&settings);

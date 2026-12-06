@@ -64,8 +64,11 @@ struct Asset {
 pub fn start(shared: sync::Shared) {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(60));
-        let busy = shared.lock().map(|rt| rt.busy).unwrap_or(true);
-        if !busy {
+        let (busy, allowed) = shared
+            .lock()
+            .map(|rt| (rt.busy, rt.snapshot.settings.auto_update))
+            .unwrap_or((true, false));
+        if allowed && !busy {
             check();
         }
         std::thread::sleep(Duration::from_secs(15 * 60));

@@ -31,6 +31,7 @@ type Settings = {
   bandwidth_limit_kib: number;
   schedule_interval_minutes: number;
   transfer_parallelism: number;
+  auto_update: boolean;
 };
 
 type Checkpoint = {
@@ -137,7 +138,7 @@ root.innerHTML = `
         <form id="settingsForm" class="settings-layout">
           <section class="panel settings-card"><div class="section-title"><span>${icon("link")}</span><h2>Server connection</h2></div><label for="serverUrl">Server URL</label><input id="serverUrl" name="serverUrl" type="url" spellcheck="false" placeholder="https://drive.example.com" required><p class="field-help">HTTPS required except on localhost.</p><label for="password">Password</label><div class="password-field"><input id="password" name="password" type="password" autocomplete="current-password" placeholder="Leave blank to keep the saved password"><button id="showPassword" class="ico" type="button" aria-label="Show password">${icon("eye")}</button></div><p class="field-help">Saved in <span id="secretStoreHint">this computer's credential store</span>.</p><div class="form-actions"><button id="testButton" type="button" class="button secondary">Test connection</button><span id="testResult" class="test-result" aria-live="polite"></span></div></section>
           <section class="panel settings-card"><div class="section-title"><span>${icon("folder")}</span><h2>Local folder</h2></div><label for="syncFolder">Sync folder location</label><input id="syncFolder" name="syncFolder" type="text" spellcheck="false" placeholder="${syncFolderPlaceholder()}" required><p class="field-help">Use a dedicated folder. Deletions here also delete on the server.</p><label for="includeRoots">Include roots</label><textarea id="includeRoots" rows="3" spellcheck="false" placeholder="Documents&#10;Photos"></textarea><p class="field-help">Empty syncs everything.</p><button id="pickFoldersButton" type="button" class="button secondary folder-pick">Choose folders from the server…</button><label for="excludePatterns">Exclusion patterns</label><textarea id="excludePatterns" rows="3" spellcheck="false" placeholder="*.tmp&#10;cache/*"></textarea><p class="field-help">Use * and ? wildcards.</p></section>
-          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><h2>Transfer and schedule</h2></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 is unlimited, per transfer.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously.</p><label for="transferParallelism">Simultaneous transfers</label><input id="transferParallelism" type="number" min="1" max="8" step="1" value="4"><p class="field-help">4 suits most connections.</p><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>Runs in the system tray.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
+          <section class="panel settings-card"><div class="section-title"><span>${icon("clock")}</span><h2>Transfer and schedule</h2></div><label for="bandwidthLimit">Bandwidth limit (KiB/s)</label><input id="bandwidthLimit" type="number" min="0" max="10485760" step="1" value="0"><p class="field-help">0 is unlimited, per transfer.</p><label for="scheduleInterval">Sync interval (minutes)</label><input id="scheduleInterval" type="number" min="0" max="10080" step="1" value="0"><p class="field-help">0 checks continuously.</p><label for="transferParallelism">Simultaneous transfers</label><input id="transferParallelism" type="number" min="1" max="8" step="1" value="4"><p class="field-help">4 suits most connections.</p><label class="switch-row"><span><strong>Automatic updates</strong><small>Installs a newer build and restarts NoDrive. Turn off to keep this build while testing.</small></span><input id="autoUpdate" type="checkbox"><span class="switch" aria-hidden="true"></span></label><label class="switch-row"><span><strong id="autostartLabel">Start at login</strong><small>Runs in the system tray.</small></span><input id="startWithWindows" type="checkbox"><span class="switch" aria-hidden="true"></span></label></section>
           <section class="panel settings-card release-card"><div class="section-title"><span>${icon("info")}</span><h2>Release notes</h2></div><div id="releaseList" class="release-list"><p class="field-help">Loading release notes…</p></div></section>
           <section class="panel settings-card danger-card"><div class="section-title"><span>${icon("alert")}</span><h2>Reset client data</h2></div><p class="field-help">Removes the saved server, password, baselines, and logs from this PC, and turns off <span id="autostartResetHint">start at login</span>. Synchronized files stay on this PC and on the server.</p><div class="form-actions"><button id="resetClientButton" type="button" class="button danger">Reset client data</button></div></section>
           <div class="save-bar" id="saveBar" data-dirty="false"><div><strong id="saveTitle">Unsaved changes</strong><span id="saveHint">Save to restart sync with the new configuration.</span></div><button id="saveButton" type="submit" class="button primary">Save settings</button></div>
@@ -344,6 +345,7 @@ function fillSettings(settings: Settings) {
   element<HTMLInputElement>("bandwidthLimit").value = String(settings.bandwidth_limit_kib);
   element<HTMLInputElement>("scheduleInterval").value = String(settings.schedule_interval_minutes);
   element<HTMLInputElement>("transferParallelism").value = String(settings.transfer_parallelism);
+  element<HTMLInputElement>("autoUpdate").checked = settings.auto_update;
   element<HTMLInputElement>("password").value = "";
   setDirty(false);
 }
@@ -511,6 +513,7 @@ async function saveSettings(event: SubmitEvent) {
       bandwidthLimitKib: Number(element<HTMLInputElement>("bandwidthLimit").value),
       scheduleIntervalMinutes: Number(element<HTMLInputElement>("scheduleInterval").value),
       transferParallelism: Number(element<HTMLInputElement>("transferParallelism").value),
+      autoUpdate: element<HTMLInputElement>("autoUpdate").checked,
     });
     render(value);
     void refreshStamp(value.settings.server_url);

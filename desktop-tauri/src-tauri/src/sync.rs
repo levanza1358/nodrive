@@ -31,6 +31,10 @@ pub struct Settings {
     pub bandwidth_limit_kib: u64,
     #[serde(default, alias = "ScheduleIntervalMinutes")]
     pub schedule_interval_minutes: u64,
+    // auto_update installs a newer release without asking, which restarts the app. Turning it off
+    // keeps whatever build is running in place — useful while testing one.
+    #[serde(default = "yes")]
+    pub auto_update: bool,
     // transfer_parallelism is how many files download at once on a pass that pulls many. 0 or 1
     // means one at a time. It is clamped to TRANSFER_MAX so a mistyped value cannot open a hundred
     // sockets against a personal server.
@@ -390,6 +394,7 @@ pub fn defaults() -> Settings {
         bandwidth_limit_kib: 0,
         schedule_interval_minutes: 0,
         transfer_parallelism: default_parallelism(),
+        auto_update: true,
     }
 }
 
@@ -1651,6 +1656,7 @@ pub fn test_url(server_url: &str, password: &str) -> Result<(), String> {
         bandwidth_limit_kib: 0,
         schedule_interval_minutes: 0,
         transfer_parallelism: default_parallelism(),
+        auto_update: true,
     };
     validate(&settings)?;
     let client = Client::builder()
@@ -3942,6 +3948,7 @@ mod tests {
             bandwidth_limit_kib: 0,
             schedule_interval_minutes: 0,
             transfer_parallelism: default_parallelism(),
+            auto_update: true,
         }
     }
 
