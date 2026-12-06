@@ -387,6 +387,13 @@ pub async fn rename(state: &AppState, req: Request<Body>) -> Response {
             },
         );
         meta.files.insert(to.clone(), old.clone());
+        // A share follows the file it points at; leaving the old path behind would make the prune
+        // step drop a link the owner never revoked.
+        for sh in meta.shares.values_mut() {
+            if sh.path == from {
+                sh.path = to.clone();
+            }
+        }
         meta.next_change_id += 1;
         let id = meta.next_change_id.to_string();
         meta.changes_mut().push(crate::state::Change {
@@ -439,6 +446,12 @@ pub async fn rename(state: &AppState, req: Request<Body>) -> Response {
     rekey(&mut meta.files, &from, &to);
     rekey(&mut meta.directories, &from, &to);
     rekey(&mut meta.versions, &from, &to);
+    // Shares on files inside the moved folder move with them, the same rule `rekey` applies.
+    for sh in meta.shares.values_mut() {
+        if let Some(rest) = sh.path.strip_prefix(&format!("{from}/")) {
+            sh.path = format!("{to}/{rest}");
+        }
+    }
     let ts = now();
     let prefix_to = format!("{to}/");
 

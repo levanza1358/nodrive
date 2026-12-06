@@ -2078,6 +2078,88 @@ async fn share_password_expiry_limit_and_persistence() {
     assert_eq!(short_ok.text(), "secret");
 }
 
+/// A share is a handle on a live file. Deleting the file has to take the link with it, or the owner
+/// keeps a row that looks active and serves nothing.
+#[tokio::test]
+async fn share_disappears_when_its_file_is_deleted() {
+    let t = test_server();
+    t.put("a.txt", "secret").await;
+    let token = t
+        .send("POST", "/api/shares", &json!({"path": "a.txt", "expires_in": 600}).to_string())
+        .await
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(t.delete("a.txt").await.status, 200);
+    let listed = t.send("GET", "/api/shares", "").await;
+    assert!(
+        !listed.text().contains(&token),
+        "share survived the delete: {}",
+        listed.text()
+    );
+    let served = t.send("GET", &format!("/api/public/share/{token}"), "").await;
+    assert_eq!(served.status, 404, "deleted file still served through a share");
+}
+
+/// Deleting a folder takes its files with it, so a share on one of them dies the same way.
+#[tokio::test]
+async fn share_disappears_when_its_folder_is_deleted() {
+    let t = test_server();
+    t.send("POST", "/api/v1/folders", &json!({"path": "proj"}).to_string()).await;
+    t.put("proj/a.txt", "secret").await;
+    let token = t
+        .send("POST", "/api/shares", &json!({"path": "proj/a.txt", "expires_in": 600}).to_string())
+        .await
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(t.send("GET", "/api/shares", "").await.text().contains(&token));
+
+    let version = t.state.meta.lock().unwrap().directories["proj"].version.clone();
+    let deleted = t
+        .send_with(
+            "DELETE",
+            "/api/v1/folders?path=proj",
+            "",
+            &[("if-match", &format!("\"{version}\""))],
+        )
+        .await;
+    assert_eq!(deleted.status, 200, "folder delete failed: {}", deleted.text());
+
+    let listed = t.send("GET", "/api/shares", "").await;
+    assert!(
+        !listed.text().contains(&token),
+        "share survived the folder delete: {}",
+        listed.text()
+    );
+}
+
+/// The file list has to say which rows are public, so the owner sees the link without opening it.
+#[tokio::test]
+async fn file_list_marks_shared_rows() {
+    let t = test_server();
+    t.put("a.txt", "one").await;
+    t.put("b.txt", "two").await;
+    t.send("POST", "/api/shares", &json!({"path": "a.txt", "expires_in": 600}).to_string())
+        .await;
+
+    let listed = t.send("GET", "/api/files/list", "").await;
+    let files = listed.json()["files"].as_array().cloned().unwrap();
+    let flag = |name: &str| {
+        files
+            .iter()
+            .find(|f| f["path"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from the list"))["shared"]
+            .as_bool()
+            .unwrap_or(false)
+    };
+    assert!(flag("a.txt"), "shared file not marked: {files:?}");
+    assert!(!flag("b.txt"), "unshared file marked as shared: {files:?}");
+}
+
 // ---- folder rename fan-out -------------------------------------------------------------
 
 #[tokio::test]
@@ -2861,4 +2943,39 @@ async fn listing_includes_folders_the_disk_has_but_state_does_not() {
         inner_names.iter().any(|n| n == "inner.txt"),
         "subfolder listing skipped a file on disk: {inner_names:?}"
     );
+}
+
+/// A share follows the file through a rename instead of dying with the old path.
+#[tokio::test]
+async fn share_follows_a_renamed_file() {
+    let t = test_server();
+    let version = t.put_version("a.txt", "secret").await;
+    let token = t
+        .send("POST", "/api/shares", &json!({"path": "a.txt", "expires_in": 600}).to_string())
+        .await
+        .json()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let renamed = t
+        .send(
+            "POST",
+            "/api/v1/rename",
+            &json!({"from": "a.txt", "to": "b.txt", "version": version}).to_string(),
+        )
+        .await;
+    assert_eq!(renamed.status, 200, "rename failed: {}", renamed.text());
+
+    let listed = t.send("GET", "/api/shares", "").await;
+    let shares = listed.json()["shares"].as_array().cloned().unwrap();
+    let share = shares
+        .iter()
+        .find(|s| s["token"] == token)
+        .unwrap_or_else(|| panic!("share lost on rename: {shares:?}"));
+    assert_eq!(share["path"], "b.txt", "share kept the old path: {share:?}");
+
+    let served = t.send("GET", &format!("/s/{token}"), "").await;
+    assert_eq!(served.status, 200, "share broke on rename: {}", served.text());
+    assert_eq!(served.text(), "secret");
 }

@@ -56,7 +56,25 @@ pub fn prune_meta_locked(app: &AppState, meta: &mut Metadata) {
         let start = changes.len() - MAX_CHANGES;
         *changes = changes[start..].to_vec();
     }
+    prune_dead_shares(meta);
     prune_tombstones_locked(app, meta);
+}
+
+/// A share whose file is gone — deleted, renamed, or purged — serves nothing: `check_share` already
+/// answers 404 for it, so leaving the row behind only shows the owner a link that looks alive.
+fn prune_dead_shares(meta: &mut Metadata) {
+    if meta.shares.is_empty() {
+        return;
+    }
+    let dead: Vec<String> = meta
+        .shares
+        .iter()
+        .filter(|(_, sh)| !meta.files.get(&sh.path).map(|st| !st.deleted).unwrap_or(false))
+        .map(|(token, _)| token.clone())
+        .collect();
+    for token in dead {
+        meta.shares.remove(&token);
+    }
 }
 
 /// A tombstone is still needed when a retained change row announces it, a version blob holds

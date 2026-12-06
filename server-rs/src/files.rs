@@ -35,6 +35,9 @@ pub async fn list(state: &AppState, req: Request<Body>) -> Response {
     let mut out: Vec<Value> = Vec::new();
     {
         let meta = state.meta.lock().unwrap();
+        // A row says so when a share link points at it, so the owner can see what is public.
+        let shared: std::collections::HashSet<&str> =
+            meta.shares.values().map(|sh| sh.path.as_str()).collect();
         for (path, st) in &meta.files {
             if st.deleted {
                 continue;
@@ -47,6 +50,7 @@ pub async fn list(state: &AppState, req: Request<Body>) -> Response {
                 "name": path_name(path),
                 "path": path,
                 "is_directory": false,
+                "shared": shared.contains(path.as_str()),
                 "version": st.version,
                 "etag": quote(&st.version),
                 "hash": st.hash,
