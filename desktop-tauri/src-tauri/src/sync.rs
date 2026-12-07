@@ -1481,6 +1481,11 @@ fn is_ignored_file(path: &str) -> bool {
     ) {
         return true;
     }
+    // Leftovers from the client this one replaced: "<name>.endrive-download" and
+    // "<name>.endrive-download-<stamp>" are partial copies, never user content.
+    if lower.contains(".endrive-download") {
+        return true;
+    }
     // EFS<n>.tmp and ~RF<hex>.TMP: "file is in use" and Word autosave leftovers.
     let numbered_temp = |prefix: &str, hex: bool| {
         lower
@@ -1946,6 +1951,10 @@ fn full_reconcile(
         .chain(keys.keys())
         .collect();
     let mut handled: HashMap<&String, ()> = HashMap::new();
+    // Creations the server has never held are independent of everything else in this pass, so they
+    // are collected here and sent by a pool of workers instead of one round trip per file. Every
+    // later arm reads or corrects state that the loop keeps, so those stay sequential.
+    let mut creations: Vec<(String, String, String, Option<String>)> = Vec::new();
     for key in ordered {
         if !handled.insert(key, ()).is_none() || settled.contains_key(key) {
             continue;
@@ -1996,13 +2005,12 @@ fn full_reconcile(
             .unwrap_or(false);
         match (b, l, r, lc, rc) {
             (None, Some((p, h)), None, _, _) => {
-                upload(client, auth, settings, root, &p, &h, None, &mut state, key, shared, app, &limiter)?;
+                creations.push((key.clone(), p, h, None));
+                continue;
             }
             (None, Some((p, h)), Some((_, r)), _, _) if r.deleted => {
-                upload(
-                    client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
-                    shared, app, &limiter,
-                )?;
+                creations.push((key.clone(), p, h, Some(r.version)));
+                continue;
             }
             (None, None, Some((p, r)), _, _) if !r.deleted => {
                 download(
@@ -2030,18 +2038,21 @@ fn full_reconcile(
                         &limiter,
                     )?;
                 } else {
-                    upload(
-                        client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
-                        shared, app, &limiter,
-                    )?;
+                    store(
+                        &mut state,
+                        &key,
+                        upload(
+                            client, auth, settings, root, &p, &h, Some(&r.version), shared, app,
+                            &limiter,
+                        )?,
+                    );
                 }
             }
             (Some(_), Some((p, h)), Some((_rp, r)), true, false) if !r.deleted => {
                 match upload(
-                    client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key, shared,
-                    app, &limiter,
+                    client, auth, settings, root, &p, &h, Some(&r.version), shared, app, &limiter,
                 ) {
-                    Ok(()) => {}
+                    Ok(result) => store(&mut state, &key, result),
                     Err(error) if !is_precondition_failed(&error) => return Err(error),
                     Err(_) => {
                         // The server moved on between the manifest and this upload. Pull what it
@@ -2090,10 +2101,14 @@ fn full_reconcile(
                         &limiter,
                     )?;
                 } else {
-                    upload(
-                        client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
-                        shared, app, &limiter,
-                    )?;
+                    store(
+                        &mut state,
+                        &key,
+                        upload(
+                            client, auth, settings, root, &p, &h, Some(&r.version), shared, app,
+                            &limiter,
+                        )?,
+                    );
                 }
             }
             // Both sides changed and the server removed its copy. A stale delete must not erase a
@@ -2117,19 +2132,24 @@ fn full_reconcile(
                         ),
                     }
                 } else {
-                    upload(
-                        client, auth, settings, root, &p, &h, Some(&r.version), &mut state, key,
-                        shared, app, &limiter,
-                    )?;
+                    store(
+                        &mut state,
+                        &key,
+                        upload(
+                            client, auth, settings, root, &p, &h, Some(&r.version), shared, app,
+                            &limiter,
+                        )?,
+                    );
                 }
             }
             // The path is gone from the server entirely (no tombstone to compare against). There is
             // no server copy to compete with, so the local edit simply becomes the current version.
             (Some(_), Some((p, h)), None, true, true) => {
-                upload(
-                    client, auth, settings, root, &p, &h, None, &mut state, key, shared, app,
-                    &limiter,
-                )?;
+                store(
+                    &mut state,
+                    &key,
+                    upload(client, auth, settings, root, &p, &h, None, shared, app, &limiter)?,
+                );
             }
             // Gone locally and already deleted on the server: nothing to send, just forget it.
             // Without this the stale baseline version survives and later triggers a 412 delete.
@@ -2165,6 +2185,41 @@ fn full_reconcile(
             }
             _ => {}
         }
+        save_state(settings, &state)?;
+    }
+    // New files are sent last, through the worker pool. A plain create has no server version to
+    // compare against and touches no shared state until its result is applied here, so running
+    // several at once is safe and cuts a folder of small files from one round trip each to a
+    // fraction of it.
+    let (plain, replacements): (Vec<_>, Vec<_>) =
+        creations.into_iter().partition(|(_, _, _, v)| v.is_none());
+    let outcomes = fetch_many(plain, settings.transfer_parallelism, |(_, path, hash, _)| {
+        upload(
+            client, auth, settings, root, &path, &hash, None, shared, app, &limiter,
+        )
+    });
+    for ((key, _, _, _), outcome) in outcomes {
+        match outcome {
+            Ok(result) => store(&mut state, &key, result),
+            Err(error) => return Err(error),
+        }
+    }
+    // Replacing a server tombstone needs the version that tombstone carries, and each of those
+    // writes state the next one has to see, so they stay sequential.
+    for (key, path, hash, version) in replacements {
+        let result = upload(
+            client,
+            auth,
+            settings,
+            root,
+            &path,
+            &hash,
+            version.as_deref(),
+            shared,
+            app,
+            &limiter,
+        )?;
+        store(&mut state, &key, result);
         save_state(settings, &state)?;
     }
     sync_directories(
@@ -2351,10 +2406,14 @@ fn incremental_reconcile(
                         let current = hash(&local_path).map_err(|e| e.to_string())?;
                         // The tombstone version is what the server still holds for this path, so the
                         // new bytes replace the deletion instead of being refused as a duplicate.
-                        upload(
-                            client, auth, settings, root, &rel, &current, Some(&ch.version),
-                            &mut state, &key, shared, app, &limiter,
-                        )?;
+                        store(
+                            &mut state,
+                            &key,
+                            upload(
+                                client, auth, settings, root, &rel, &current, Some(&ch.version),
+                                shared, app, &limiter,
+                            )?,
+                        );
                         if !ch.change_id.is_empty() {
                             state.cursor = ch.change_id.clone();
                         }
@@ -2526,6 +2585,33 @@ fn incremental_reconcile(
     for (key, planned) in planned_folder_moves(settings, root, &state, local) {
         renames.entry(key).or_insert(planned);
     }
+    // Brand-new files go up through the worker pool before the ordered pass. A create has no server
+    // version to compare against and touches nothing shared, so several can be in flight at once;
+    // the pass below then sees them as unchanged. Without this a folder copied in at once went up
+    // one file per round trip, ignoring the parallelism setting.
+    let bare: Vec<(String, String, String)> = local
+        .iter()
+        .filter(|(key, _)| {
+            !state.baseline.contains_key(*key)
+                && !renames.contains_key(*key)
+                && newest_change(&changes_resp.changes, key).is_none()
+        })
+        .map(|(key, (p, h))| (key.to_string(), p.to_string(), h.to_string()))
+        .collect();
+    let outcomes = fetch_many(bare, settings.transfer_parallelism, |(_, path, hash)| {
+        upload(client, auth, settings, root, &path, &hash, None, shared, app, &limiter)
+    });
+    for ((key, _, _), outcome) in outcomes {
+        match outcome {
+            Ok(result) => store(&mut state, &key, result),
+            // The server already has this path but the change feed never told us (a pruned
+            // baseline, an old cursor). The ordered pass below knows how to reconcile it; failing
+            // here would abort the whole cycle over one file.
+            Err(error) if is_precondition_failed(&error) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    save_state(settings, &state)?;
     for (key, (p, h)) in local {
         if renames.contains_key(key)
             && finish_local_rename(
@@ -2566,11 +2652,14 @@ fn incremental_reconcile(
             // fails with 412 because the path already exists. The version this device last
             // synchronized is the one the server still holds.
             let version = upload_version(r_opt, state.baseline.get(key)).map(str::to_string);
-            let rejected = match upload(
-                client, auth, settings, root, p, h, version.as_deref(), &mut state, key, shared,
-                app, &limiter,
-            ) {
-                Ok(()) => false,
+            let outcome = upload(
+                client, auth, settings, root, p, h, version.as_deref(), shared, app, &limiter,
+            );
+            let rejected = match outcome {
+                Ok(result) => {
+                    store(&mut state, key, result);
+                    false
+                }
                 Err(error) if is_precondition_failed(&error) => true,
                 Err(error) => return Err(error),
             };
@@ -2593,10 +2682,14 @@ fn incremental_reconcile(
                     )?;
                 } else {
                     // This device wrote later, so its bytes become the server's current version.
-                    upload(
-                        client, auth, settings, root, p, h, Some(&r.version), &mut state, key,
-                        shared, app, &limiter,
-                    )?;
+                    store(
+                        &mut state,
+                        key,
+                        upload(
+                            client, auth, settings, root, p, h, Some(&r.version), shared, app,
+                            &limiter,
+                        )?,
+                    );
                 }
                 continue;
             }
@@ -2607,10 +2700,9 @@ fn incremental_reconcile(
                 Some(current) if Some(current.as_str()) != version.as_deref() => {
                     log_line("Info", "Upload", p, format!("Retrying with server version {current}"));
                     match upload(
-                        client, auth, settings, root, p, h, Some(&current), &mut state, key,
-                        shared, app, &limiter,
+                        client, auth, settings, root, p, h, Some(&current), shared, app, &limiter,
                     ) {
-                        Ok(()) => {}
+                        Ok(result) => store(&mut state, key, result),
                         Err(error) if is_precondition_failed(&error) => push(
                             shared,
                             app,
@@ -2924,6 +3016,24 @@ fn delete_remote_folder(
     Ok(true)
 }
 
+// UploadResult is what the server kept for a path this client just sent. When the file grew or was
+// saved underneath the transfer the recorded version is a snapshot, not the settled content, and the
+// next scan sends it again on its own; no extra flag is needed here.
+struct UploadResult {
+    baseline: Baseline,
+}
+
+// store records what the server kept for a path. A file that changed mid-transfer is recorded too:
+// the server really holds those bytes, and the next scan sees the settled content and resends it.
+fn store(state: &mut SyncState, key: &str, result: Option<UploadResult>) {
+    if let Some(result) = result {
+        state.baseline.insert(key.to_string(), result.baseline);
+    }
+}
+
+// upload sends one file and reports what the server kept for it. Ok(None) means the file could not
+// be read right now (a save in progress, an app holding it open): not a cycle failure, just a retry
+// on the next pass.
 fn upload(
     c: &Client,
     a: &str,
@@ -2932,12 +3042,10 @@ fn upload(
     p: &str,
     h: &str,
     v: Option<&str>,
-    st: &mut SyncState,
-    k: &str,
     shared: &Shared,
     app: &AppHandle,
     limiter: &Arc<BandwidthLimiter>,
-) -> Result<(), String> {
+) -> Result<Option<UploadResult>, String> {
     let path = safe(root, p)?;
     // The file can vanish between the scan and this upload (a save, a rename, or the editor
     // swapping its temp file), or be held open by the app editing it. Neither is a sync failure:
@@ -2953,7 +3061,7 @@ fn upload(
                 p,
                 format!("File is temporarily unavailable; retrying next cycle: {error}"),
             );
-            return Ok(());
+            return Ok(None);
         }
         Err(error) => return Err(error.to_string()),
     };
@@ -2973,17 +3081,14 @@ fn upload(
             limiter,
             Reporter::new(shared, app, "Upload", p, 0, Some(0)),
         )?;
-        let stored = server_path(&uploaded.path, p);
-        st.baseline.insert(
-            k.into(),
-            Baseline {
+        push(shared, app, "Info", "Upload", p, "Uploaded");
+        return Ok(Some(UploadResult {
+            baseline: Baseline {
                 hash: uploaded.hash,
                 version: uploaded.version,
-                path: stored,
+                path: server_path(&uploaded.path, p),
             },
-        );
-        push(shared, app, "Info", "Upload", p, "Uploaded");
-        return Ok(());
+        }));
     }
     // A large file goes up as blocks, so editing one page of it costs one block instead of the whole
     // file. Unsupported means the server does not know that endpoint; the resumable path below covers
@@ -2991,38 +3096,28 @@ fn upload(
     if size >= DELTA_MIN {
         match upload_delta(c, a, s, &path, p, h, size, v, shared, app, limiter)? {
             DeltaOutcome::Uploaded(uploaded) => {
-                let stored = server_path(&uploaded.path, p);
-                if !uploaded.hash.eq_ignore_ascii_case(h) {
-                    st.baseline.insert(
-                        k.into(),
-                        Baseline {
-                            hash: uploaded.hash,
-                            version: uploaded.version,
-                            path: stored,
-                        },
-                    );
-                    push(
-                        shared,
-                        app,
-                        "Warning",
-                        "Upload",
-                        p,
-                        "File changed while uploading; retrying next cycle",
-                    );
-                    return Ok(());
-                }
-                st.baseline.insert(
-                    k.into(),
-                    Baseline {
-                        hash: uploaded.hash,
-                        version: uploaded.version,
-                        path: stored,
+                let changed = !uploaded.hash.eq_ignore_ascii_case(h);
+                push(
+                    shared,
+                    app,
+                    if changed { "Warning" } else { "Info" },
+                    "Upload",
+                    p,
+                    if changed {
+                        "File changed while uploading; retrying next cycle"
+                    } else {
+                        "Uploaded"
                     },
                 );
-                push(shared, app, "Info", "Upload", p, "Uploaded");
-                return Ok(());
+                return Ok(Some(UploadResult {
+                    baseline: Baseline {
+                        hash: uploaded.hash,
+                        version: uploaded.version,
+                        path: server_path(&uploaded.path, p),
+                    },
+                }));
             }
-            DeltaOutcome::Changed => return Ok(()),
+            DeltaOutcome::Changed => return Ok(None),
             DeltaOutcome::Unsupported => {
                 file = fs::File::open(&path).map_err(|e| e.to_string())?;
             }
@@ -3054,39 +3149,29 @@ fn upload(
         let reporter = Reporter::new(shared, app, "Upload", p, session.offset, Some(size));
         upload_resumable(c, a, s, file, &session, v, size, limiter, reporter)?
     };
-    let stored = server_path(&uploaded.path, p);
     // The file changed while it was being sent: a save in progress, or a copy still growing. The
     // server now holds the bytes it received, so record exactly that version. Never fail the cycle
     // for one path: the next scan sees the settled content and uploads it whole.
-    if !uploaded.hash.eq_ignore_ascii_case(h) {
-        st.baseline.insert(
-            k.into(),
-            Baseline {
-                hash: uploaded.hash,
-                version: uploaded.version,
-                path: stored,
-            },
-        );
-        push(
-            shared,
-            app,
-            "Warning",
-            "Upload",
-            p,
-            "File changed while uploading; retrying next cycle",
-        );
-        return Ok(());
-    }
-    st.baseline.insert(
-        k.into(),
-        Baseline {
-            hash: uploaded.hash,
-            version: uploaded.version,
-            path: stored,
+    let changed = !uploaded.hash.eq_ignore_ascii_case(h);
+    push(
+        shared,
+        app,
+        if changed { "Warning" } else { "Info" },
+        "Upload",
+        p,
+        if changed {
+            "File changed while uploading; retrying next cycle"
+        } else {
+            "Uploaded"
         },
     );
-    push(shared, app, "Info", "Upload", p, "Uploaded");
-    Ok(())
+    Ok(Some(UploadResult {
+        baseline: Baseline {
+            hash: uploaded.hash,
+            version: uploaded.version,
+            path: server_path(&uploaded.path, p),
+        },
+    }))
 }
 
 // better_remote picks between two remote spellings of one name: a live entry beats a tombstone, then
@@ -3376,10 +3461,13 @@ fn same_bytes(a: &Path, b: &Path) -> bool {
 //
 // A side effect worth knowing: one slow file no longer holds up the rest of a first bind, which is
 // what makes a large fresh sync feel like a copy instead of a crawl.
-fn fetch_many<T, F>(jobs: Vec<T>, workers: u64, pull: F) -> Vec<(T, Result<DownloadOutcome, String>)>
+// fetch_many runs independent jobs through up to `workers` threads. Results arrive in whatever
+// order the workers finish; every caller keys them by job, so the order carries no meaning.
+fn fetch_many<T, R, F>(jobs: Vec<T>, workers: u64, pull: F) -> Vec<(T, R)>
 where
     T: Clone + Send,
-    F: Fn(T) -> Result<DownloadOutcome, String> + Sync,
+    R: Send,
+    F: Fn(T) -> R + Sync,
 {
     let workers = workers.clamp(1, TRANSFER_MAX) as usize;
     if workers == 1 || jobs.len() <= 1 {
@@ -3389,8 +3477,7 @@ where
         }).collect();
     }
     let queue = Arc::new(Mutex::new(jobs.into_iter()));
-    let collected: Arc<Mutex<Vec<(T, Result<DownloadOutcome, String>)>>> =
-        Arc::new(Mutex::new(Vec::new()));
+    let collected: Arc<Mutex<Vec<(T, R)>>> = Arc::new(Mutex::new(Vec::new()));
     let pull = &pull;
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -3406,8 +3493,6 @@ where
             });
         }
     });
-    // Results arrive in whatever order the workers finish. The caller applies them by path, so the
-    // order carries no meaning; only the count and the per-path outcome do.
     Arc::try_unwrap(collected)
         .map(|m| m.into_inner().unwrap_or_default())
         .unwrap_or_default()
@@ -4578,7 +4663,7 @@ mod tests {
         let seen = Mutex::new(Vec::new());
         let outcomes = fetch_many(jobs, 4, |job| {
             seen.lock().unwrap().push(job);
-            Ok(DownloadOutcome::Installed)
+            Ok::<_, String>(DownloadOutcome::Installed)
         });
         assert_eq!(outcomes.len(), 40);
         let mut visited = seen.into_inner().unwrap();
@@ -4595,7 +4680,7 @@ mod tests {
             if job == "bad" {
                 return Err("unreadable".to_string());
             }
-            Ok(DownloadOutcome::Installed)
+            Ok::<_, String>(DownloadOutcome::Installed)
         });
         let failed: Vec<String> = outcomes
             .iter()
@@ -4626,7 +4711,7 @@ mod tests {
             drop(p);
             thread::sleep(Duration::from_millis(10));
             *active2.lock().unwrap() -= 1;
-            Ok(DownloadOutcome::Installed)
+            Ok::<_, String>(DownloadOutcome::Installed)
         });
         assert!(*peak.lock().unwrap() <= TRANSFER_MAX as usize);
     }
@@ -4999,6 +5084,15 @@ mod tests {
         assert!(!is_included(&value, "Docs/.notes.txt.swp"));
         assert!(!is_included(&value, "Docs/~RFa1b2c3.TMP"));
         assert!(!is_included(&value, "Docs/EFS12345.tmp"));
+        // Partial copies left by the client this one replaced.
+        assert!(!is_included(
+            &value,
+            "Docs/Laporan 2020.xls.endrive-download"
+        ));
+        assert!(!is_included(
+            &value,
+            "Docs/Laporan 2020.xls.endrive-download-1780736922"
+        ));
         assert!(is_included(&value, "Docs/LAPORAN PRODUKSI.docx"));
         // A real document whose name merely ends in ~ is not a lock file.
         assert!(is_included(&value, "Docs/notes~.txt"));

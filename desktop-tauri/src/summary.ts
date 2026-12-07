@@ -59,7 +59,8 @@ const stamp = (value: Snapshot) => {
 const verb = (item: Activity) => {
   if (/move|rename/i.test(item.category)) return "Moved";
   if (/delete/i.test(item.category)) return "Deleted";
-  if (/upload|download/i.test(item.category)) return "Edited";
+  if (/upload/i.test(item.category)) return "Uploaded";
+  if (/download/i.test(item.category)) return "Downloaded";
   return item.message;
 };
 
